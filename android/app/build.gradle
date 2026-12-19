@@ -1,0 +1,49 @@
+plugins { id 'com.android.application' }
+android {
+  namespace 'dev.codexpad.app'
+  compileSdk 36
+  defaultConfig {
+    applicationId "dev.codexpad.app"
+    minSdk 29
+    targetSdk 36
+    versionCode 1
+    versionName "0.1.0"
+    ndk { abiFilters 'arm64-v8a' }
+  }
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+  sourceSets {
+    main {
+      assets.srcDirs += ['../../buildcache/assets']
+      jniLibs.srcDirs += ['../../buildcache/jni']
+    }
+  }
+  androidResources { noCompress += ['tgz','bin','blob'] }
+  packaging { jniLibs { keepDebugSymbols += ['**/*.so'] } }
+  buildTypes {
+    release {
+      minifyEnabled false
+      signingConfig signingConfigs.debug
+    }
+  }
+}
+dependencies {
+  implementation files('../../buildcache/embed.jar')
+  implementation 'androidx.lifecycle:lifecycle-common:2.7.0'
+  implementation 'androidx.lifecycle:lifecycle-common-java8:2.7.0'
+  implementation 'androidx.lifecycle:lifecycle-process:2.7.0'
+  implementation 'androidx.lifecycle:lifecycle-runtime:2.7.0'
+  implementation 'androidx.fragment:fragment:1.7.1'
+  implementation 'androidx.annotation:annotation:1.8.1'
+  implementation 'androidx.tracing:tracing:1.2.0'
+  implementation 'androidx.core:core:1.13.1'
+  implementation 'androidx.window:window-java:1.2.0'
+  implementation 'com.getkeepsafe.relinker:relinker:1.4.5'
+  implementation 'androidx.exifinterface:exifinterface:1.4.1'
+}
+configurations.configureEach {
+    exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-common"
+    resolutionStrategy.force("org.jetbrains.kotlin:kotlin-stdlib:2.2.10")
+}

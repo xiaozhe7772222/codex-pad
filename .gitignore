@@ -1,0 +1,16 @@
+buildcache/
+.dart_tool/
+build/
+.gradle/
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/app/src/main/assets/*.tgz
+*.jks
+*.keystore
+*.log
+.flutter-plugins-dependencies
+out/
+release/
+

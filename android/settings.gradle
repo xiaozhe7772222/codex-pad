@@ -1,0 +1,6 @@
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+buildscript { configurations.classpath { resolutionStrategy.force("org.jetbrains.kotlin:kotlin-reflect:2.4.10") } }
+plugins { id 'com.android.application' version '9.4.1' apply false }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "CodexPad"
+include ':app'
