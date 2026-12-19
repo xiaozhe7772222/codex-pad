@@ -23,7 +23,7 @@ with zipfile.ZipFile('buildcache/app-pack.zip','w') as z:
 PY
 tool=/opt/android-sdk/build-tools/36.0.0
 "$tool/zipalign" -f -P 16 4 buildcache/app-pack.zip buildcache/pad-aligned.apk
-dest=out/Codex-Pad-0.1.0-arm64.apk
+dest=out/Codex-Pad-0.2.0-arm64.apk
 java -jar "$tool/lib/apksigner.jar" sign --ks "$keydir/pad.jks" --ks-pass file:"$keydir/pass" --ks-key-alias pad --v4-signing-enabled false --out "$dest" buildcache/pad-aligned.apk
 java -jar "$tool/lib/apksigner.jar" verify --verbose "$dest"
 "$tool/zipalign" -c -P 16 4 "$dest"

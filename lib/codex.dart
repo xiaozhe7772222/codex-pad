@@ -204,7 +204,7 @@ class CodexClient extends ChangeNotifier {
         'clientInfo': {
           'name': 'codex_pad',
           'title': 'Codex Pad',
-          'version': '0.1.0',
+          'version': '0.2.0',
         },
         'capabilities': {
           'experimentalApi': true,
@@ -737,7 +737,7 @@ class CodexClient extends ChangeNotifier {
           [
             if (item['server'] != null) item['server'],
             item['tool'],
-            state,
+            if (item['type']=='dynamicToolCall' && item['status']=='inProgress') '请求使用工具' else state,
             _map(item['error'])['message'],
           ].where((x) => _s(x).isNotEmpty).join(' · '),
         );

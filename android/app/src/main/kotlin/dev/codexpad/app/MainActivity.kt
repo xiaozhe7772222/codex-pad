@@ -26,6 +26,7 @@ class SessionService: Service() {
 }
 
 class MainActivity : FlutterActivity() {
+    private lateinit var terminals:TerminalHost
     private lateinit var bus:MethodChannel
     private val main=Handler(Looper.getMainLooper())
     private val control=Executors.newSingleThreadExecutor()
@@ -36,6 +37,7 @@ class MainActivity : FlutterActivity() {
     @Volatile private var closed=false
     private val root="/data/local/dev.codexpad.app/v1"
     private val bb="/data/adb/ksu/bin/busybox"
+    private val profiles by lazy { ProviderVault(this) }
     private val prefs by lazy { getSharedPreferences("pad", MODE_PRIVATE) }
     private fun stage(s:String) { main.post { if (!closed) bus.invokeMethod("stage",s) } }
     private fun quote(s:String)="'"+s.replace("'","'\\''")+"'"
@@ -43,7 +45,11 @@ class MainActivity : FlutterActivity() {
     private fun asset(n:String)=assets.open(n).bufferedReader().use{it.readText()}
     private fun shell(c:String, combine:Boolean=false)=ProcessBuilder("su","-c",c).redirectErrorStream(combine).start()
     private fun runtime(args:String, merge:Boolean=false):Process =
-        shell("exec $bb unshare "+(if(args.substringBefore(" ") in setOf("agent","check","calc")) "-mpnf" else "-m")+" --propagation private /system/bin/sh -c "+quote(asset("run-linux.sh"))+" pad "+args,merge)
+        shell("exec $bb unshare "+(when(args.substringBefore(" ")){
+            "agent","check","calc","workspace" -> "-mpnf"
+            "pty","provider","probe","server" -> "-mpf"
+            else -> "-m"
+        })+" --propagation private /system/bin/sh -c "+quote(asset("run-linux.sh"))+" pad "+args,merge)
     private fun result(p:Process, seconds:Long):String {
         val data=ByteArrayOutputStream()
         val read=thread(isDaemon=true) {
@@ -84,12 +90,20 @@ class MainActivity : FlutterActivity() {
         if(p!=null) { runCatching {p.outputStream.close()}; if(p.isAlive) p.destroy() }
         main.post { if(server==null)stopService(Intent(this, SessionService::class.java)) }
     }
+    private fun remote(mode:String,cfg:org.json.JSONObject):Process {
+        val p=runtime(mode+" "+b64(asset("provider.py")))
+        try {
+            p.outputStream.apply {write((cfg.toString()+"\n").toByteArray());flush()}
+            return p
+        }catch(_:Exception){p.destroy();error("模型适配器启动失败")}
+    }
     private fun start():String {
         detach()
         val health=prepare()
         check(!closed)
         stage("正在连接 Codex App Server")
-        val p=runtime("server")
+        val config=profiles.launchProfile()
+        val p=if(config==null) runtime("server") else remote("provider",config)
         server=p
         main.post { if(!closed && server===p)runCatching {startForegroundService(Intent(this, SessionService::class.java))} }
         listen(p,bus,false)
@@ -162,6 +176,10 @@ class MainActivity : FlutterActivity() {
     }
     override fun configureFlutterEngine(engine:FlutterEngine) {
         super.configureFlutterEngine(engine)
+        terminals=TerminalHost(engine.dartExecutor.binaryMessenger) {cwd,cols,rows->
+            check(server?.isAlive==true && !closed) {"请先连接独立 Ubuntu"}
+            runtime("pty "+b64(asset("terminal.py"))+" "+b64(cwd)+" "+cols+" "+rows,true)
+        }
         registerCheck(engine)
         Browser(this,engine)
         DeviceTools(this,engine)
@@ -181,6 +199,38 @@ class MainActivity : FlutterActivity() {
                         result(runtime(verb+" "+b64(cwd)+" "+b64(cmd),true),55)
                     }
                 }
+                "profile" -> call(control,r) { profiles.info() }
+                "saveProfile" -> call(control,r) { profiles.save(c.arguments as Map<*,*>) }
+                "probe" -> call(control,r) {
+                    check(server?.isAlive==true) { "请先连接独立 Ubuntu" }
+                    val p=remote("probe",profiles.draft(c.arguments as Map<*,*>))
+                    p.outputStream.close()
+                    result(p,25)
+                }
+                "workspace" -> {
+                    val cwd=c.argument<String>("cwd").orEmpty()
+                    val payload=c.argument<String>("json").orEmpty()
+                    call(commands,r){
+                        check(server?.isAlive==true){"请先连接独立 Ubuntu"}
+                        require(cwd.length in 1..1024 && payload.length in 2..4200000)
+                        val p=runtime("workspace "+b64(asset("workspace.py"))+" "+b64(cwd),true)
+                        try {
+                            p.outputStream.use { it.write(payload.toByteArray()) }
+                            val bytes=ByteArrayOutputStream()
+                            p.inputStream.use { input ->
+                                val block=ByteArray(32768)
+                                while(true){
+                                    val n=input.read(block)
+                                    if(n<0) break
+                                    check(bytes.size()+n<=4600000) {"文件或返回结果过大"}
+                                    bytes.write(block,0,n)
+                                }
+                            }
+                            check(p.waitFor(5,TimeUnit.SECONDS) && p.exitValue()==0){"文件服务未成功退出，请核对磁盘状态"}
+                            bytes.toString("UTF-8")
+                        } finally {if(p.isAlive)p.destroy()}
+                    }
+                }
                 "load" -> r.success(prefs.getString("ui","{}"))
                 "save" -> { prefs.edit().putString("ui",c.arguments as String).apply();r.success(true) }
                 "url" -> try {
@@ -194,6 +244,7 @@ class MainActivity : FlutterActivity() {
     }
     override fun onDestroy() {
         closed=true
+        if(::terminals.isInitialized) terminals.dispose()
         closeDiagnostic()
         detach()
         control.shutdownNow();writes.shutdownNow();commands.shutdownNow()

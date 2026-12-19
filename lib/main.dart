@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'browser.dart';
 import 'codex.dart';
 import 'workbench.dart';
+import 'profile.dart';
+import 'terminal.dart';
 import 'reply.dart';
 import 'diagnostics.dart';
 
@@ -76,6 +78,10 @@ class _ShellState extends State<Shell> {
       focus = FocusNode(),
       feed = ScrollController();
   late final CodexClient cx;
+  final shellTabs = ShellTabs();
+  ModelProfile profile = const ModelProfile();
+  String officialModel = '';
+  bool switching = false;
   bool side = true,
       connecting = false,
       fullscreen = false,
@@ -180,7 +186,10 @@ class _ShellState extends State<Shell> {
           projects.add(x);
       }
       if (projects.contains(p['cwd'])) cx.cwd = p['cwd'];
-      cx.model = p['model'] ?? '';
+      profile = await ModelProfile.read();
+      if (!mounted) return;
+      officialModel = p['model'] ?? '';
+      cx.model = profile.enabled ? profile.model : officialModel;
       cx.effort = p['effort'] ?? '';
       setState(() {});
       if (p['auto'] == true) unawaited(connect());
@@ -194,7 +203,7 @@ class _ShellState extends State<Shell> {
         jsonEncode({
           'projects': projects,
           'theme': (theme ?? widget.theme).name,
-          'model': cx.model,
+          'model': profile.enabled ? officialModel : cx.model,
           'effort': cx.effort,
           'cwd': cx.cwd,
           'auto': auto ?? cx.ready,
@@ -206,6 +215,7 @@ class _ShellState extends State<Shell> {
   @override
   void dispose() {
     host.setMethodCallHandler(null);
+    shellTabs.dispose();
     cx.dispose();
     focus.dispose();
     input.dispose();
@@ -246,6 +256,8 @@ class _ShellState extends State<Shell> {
       failure = '';
     });
     try {
+      profile = await ModelProfile.read();
+      if (profile.enabled) cx.model = profile.model;
       final h = await host.invokeMethod<String>('start');
       if (!mounted) return;
       health = h ?? '';
@@ -266,6 +278,27 @@ class _ShellState extends State<Shell> {
       toast('请先停止当前任务');
       return;
     }
+    if (shellTabs.live > 0) {
+      final stop = await showDialog<bool>(
+        context: context,
+        builder: (d) => AlertDialog(
+          title: const Text('断开 Ubuntu？'),
+          content: Text('当前有 ${shellTabs.live} 个终端，其进程将一起结束。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(d, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(d, true),
+              child: const Text('断开'),
+            ),
+          ],
+        ),
+      );
+      if (stop != true || !mounted) return;
+    }
+    shellTabs.endAll();
     await pauseBrowser();
     await revoke();
     await host.invokeMethod('close');
@@ -360,12 +393,12 @@ class _ShellState extends State<Shell> {
 
   Future<void> send() async {
     final v = input.text.trim();
-    if (v.isEmpty) return;
+    if (v.isEmpty || switching) return;
     if (!cx.ready) {
       await connect();
       if (!cx.ready) return;
     }
-    if (cx.account == '未登录') {
+    if (!profile.enabled && cx.account == '未登录') {
       if (mounted) settings();
       return;
     }
@@ -708,6 +741,46 @@ class _ShellState extends State<Shell> {
     }
   }
 
+  Future<void> selectProvider() async {
+    if (cx.busy ||
+        cx.loggingIn ||
+        cx.loginCode != null ||
+        connecting ||
+        switching) {
+      toast('请先结束任务或取消正在进行的登录');
+      return;
+    }
+    final next = await showDialog<ModelProfile>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ProfileDialog(value: profile, connected: cx.ready),
+    );
+    if (!mounted || next == null) return;
+    switching = true;
+    try {
+      if (!profile.enabled) officialModel = cx.model;
+      await pauseBrowser();
+      await revoke();
+      if (cx.ready) await host.invokeMethod('close');
+      if (!mounted) return;
+      cx.disconnected();
+      cx.threads = [];
+      cx.newChat();
+      setState(() {
+        profile = next;
+        activeTitle = null;
+        cx.model = profile.enabled ? profile.model : officialModel;
+        cx.effort = '';
+      });
+      await connect();
+      if (mounted && cx.ready) toast('当前服务 · ${profile.host}，已打开新会话');
+    } catch (e) {
+      toast(error(e));
+    } finally {
+      switching = false;
+    }
+  }
+
   void settings() {
     showDialog(
       context: context,
@@ -725,7 +798,7 @@ class _ShellState extends State<Shell> {
                     style: TextStyle(fontWeight: FontWeight.w600, fontSize: 20),
                   ),
                 ),
-                label('0.1.0', color: muted),
+                label('0.2.0', color: muted),
                 ico(Icons.close, '关闭', () => Navigator.pop(ctx)),
               ],
             ),
@@ -768,6 +841,26 @@ class _ShellState extends State<Shell> {
                         failure,
                         style: const TextStyle(color: Colors.deepOrange),
                       ),
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.cloud_outlined),
+                      title: const Text('模型服务'),
+                      subtitle: Text(
+                        profile.enabled
+                            ? '${profile.name} · ${profile.host}\n${profile.model}'
+                            : 'OpenAI 官方 · 可配置 Chat 或 Responses',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      enabled:
+                          !cx.busy &&
+                          !cx.loggingIn &&
+                          cx.loginCode == null &&
+                          !connecting,
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        selectProvider();
+                      },
+                    ),
                     if (cx.ready)
                       ListTile(
                         leading: const Icon(Icons.fact_check_outlined),
@@ -801,89 +894,93 @@ class _ShellState extends State<Shell> {
                       ),
                     const SizedBox(height: 12),
                     line(),
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('ChatGPT 账户'),
-                      subtitle: Text(cx.account),
-                      trailing: TextButton(
-                        onPressed:
-                            cx.ready && !cx.loggingIn && cx.loginCode == null
-                            ? () async {
-                                if (cx.account == '未登录') {
-                                  await cx.login();
-                                } else {
-                                  await cx.refresh();
+                    if (!profile.enabled) ...[
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('ChatGPT 账户'),
+                        subtitle: Text(cx.account),
+                        trailing: TextButton(
+                          onPressed:
+                              cx.ready && !cx.loggingIn && cx.loginCode == null
+                              ? () async {
+                                  if (cx.account == '未登录') {
+                                    await cx.login();
+                                  } else {
+                                    await cx.refresh();
+                                  }
                                 }
-                              }
-                            : null,
-                        child: Text(
-                          cx.loggingIn
-                              ? '正在获取…'
-                              : cx.account == '未登录'
-                              ? '设备码登录'
-                              : '刷新',
+                              : null,
+                          child: Text(
+                            cx.loggingIn
+                                ? '正在获取…'
+                                : cx.account == '未登录'
+                                ? '设备码登录'
+                                : '刷新',
+                          ),
                         ),
                       ),
-                    ),
-                    if (cx.ready && cx.loginCode == null)
-                      Wrap(
-                        spacing: 8,
-                        children: [
-                          TextButton.icon(
-                            onPressed: cx.loggingIn || cx.busy
-                                ? null
-                                : () => accountAction(ctx),
-                            icon: Icon(
-                              cx.account == '未登录' ? Icons.key : Icons.logout,
-                              size: 16,
+                      if (cx.ready && cx.loginCode == null)
+                        Wrap(
+                          spacing: 8,
+                          children: [
+                            TextButton.icon(
+                              onPressed: cx.loggingIn || cx.busy
+                                  ? null
+                                  : () => accountAction(ctx),
+                              icon: Icon(
+                                cx.account == '未登录' ? Icons.key : Icons.logout,
+                                size: 16,
+                              ),
+                              label: Text(
+                                cx.account == '未登录'
+                                    ? '使用 OpenAI API 密钥'
+                                    : '退出账户',
+                              ),
                             ),
-                            label: Text(
-                              cx.account == '未登录' ? '使用 OpenAI API 密钥' : '退出账户',
-                            ),
+                            if (cx.account == '未登录')
+                              TextButton(
+                                onPressed: cx.loggingIn ? null : cx.refresh,
+                                child: const Text('刷新账户'),
+                              ),
+                          ],
+                        ),
+                      if (cx.loginError != null && cx.account == '未登录')
+                        SelectableText(
+                          cx.loginError!,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            color: Colors.deepOrange,
                           ),
-                          if (cx.account == '未登录')
+                        ),
+                      if (cx.loginCode != null) ...[
+                        const Text('请在系统浏览器中登录并输入设备码，完成后返回。'),
+                        SelectableText(
+                          cx.loginCode!,
+                          style: const TextStyle(
+                            fontSize: 24,
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                        SelectableText(cx.loginUrl ?? ''),
+                        Wrap(
+                          children: [
                             TextButton(
-                              onPressed: cx.loggingIn ? null : cx.refresh,
-                              child: const Text('刷新账户'),
+                              onPressed: () async {
+                                try {
+                                  await host.invokeMethod('url', cx.loginUrl);
+                                } catch (e) {
+                                  toast(error(e));
+                                }
+                              },
+                              child: const Text('打开登录页'),
                             ),
-                        ],
-                      ),
-                    if (cx.loginError != null && cx.account == '未登录')
-                      SelectableText(
-                        cx.loginError!,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          color: Colors.deepOrange,
+                            TextButton(
+                              onPressed: cx.cancelLogin,
+                              child: const Text('取消登录'),
+                            ),
+                          ],
                         ),
-                      ),
-                    if (cx.loginCode != null) ...[
-                      const Text('请在系统浏览器中登录并输入设备码，完成后返回。'),
-                      SelectableText(
-                        cx.loginCode!,
-                        style: const TextStyle(
-                          fontSize: 24,
-                          fontFamily: 'monospace',
-                        ),
-                      ),
-                      SelectableText(cx.loginUrl ?? ''),
-                      Wrap(
-                        children: [
-                          TextButton(
-                            onPressed: () async {
-                              try {
-                                await host.invokeMethod('url', cx.loginUrl);
-                              } catch (e) {
-                                toast(error(e));
-                              }
-                            },
-                            child: const Text('打开登录页'),
-                          ),
-                          TextButton(
-                            onPressed: cx.cancelLogin,
-                            child: const Text('取消登录'),
-                          ),
-                        ],
-                      ),
+                      ],
                     ],
                     line(),
                     const SizedBox(height: 16),
@@ -928,7 +1025,7 @@ class _ShellState extends State<Shell> {
                         showLicensePage(
                           context: context,
                           applicationName: 'Codex Pad',
-                          applicationVersion: '0.1.0',
+                          applicationVersion: '0.2.0',
                         );
                       },
                       child: const Text('开源许可'),
@@ -1130,19 +1227,28 @@ class _ShellState extends State<Shell> {
                   scrollDirection: Axis.horizontal,
                   child: Row(
                     children: [
-                      PopupMenuButton<String>(
-                        tooltip: '模型',
-                        onSelected: (s) {
-                          setState(() => cx.model = s);
-                          save();
-                        },
-                        itemBuilder: (_) => [
-                          const PopupMenuItem(value: '', child: Text('默认模型')),
-                          for (final m in cx.models)
-                            PopupMenuItem(value: m, child: Text(m)),
-                        ],
-                        child: menuText(cx.model.isEmpty ? '默认模型' : cx.model),
-                      ),
+                      if (profile.enabled)
+                        InkWell(
+                          onTap: selectProvider,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 190),
+                            child: menuText(profile.model),
+                          ),
+                        )
+                      else
+                        PopupMenuButton<String>(
+                          tooltip: '模型',
+                          onSelected: (s) {
+                            setState(() => cx.model = s);
+                            save();
+                          },
+                          itemBuilder: (_) => [
+                            const PopupMenuItem(value: '', child: Text('默认模型')),
+                            for (final m in cx.models)
+                              PopupMenuItem(value: m, child: Text(m)),
+                          ],
+                          child: menuText(cx.model.isEmpty ? '默认模型' : cx.model),
+                        ),
                       PopupMenuButton<String>(
                         tooltip: '推理强度',
                         onSelected: (s) {
@@ -1195,7 +1301,7 @@ class _ShellState extends State<Shell> {
     padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 7),
     child: Row(
       children: [
-        label(t, color: muted),
+        if(profile.enabled && t==profile.model) Flexible(child:label(t,color:muted)) else label(t,color:muted),
         Icon(Icons.keyboard_arrow_down, color: muted, size: 16),
       ],
     ),
@@ -1286,12 +1392,19 @@ class _ShellState extends State<Shell> {
                 if (!cx.ready && !connecting)
                   TextButton(onPressed: connect, child: const Text('连接环境')),
                 if (cx.ready)
-                  TextButton(
-                    onPressed: settings,
-                    child: label(
-                      cx.account == '未登录' ? '登录 ChatGPT' : '账户已连接',
-                      color: accent,
-                      size: 12,
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: box.maxWidth * .38),
+                    child: TextButton(
+                      onPressed: settings,
+                      child: label(
+                        profile.enabled
+                            ? profile.host
+                            : cx.account == '未登录'
+                            ? '登录 ChatGPT'
+                            : '账户已连接',
+                        color: accent,
+                        size: 12,
+                      ),
                     ),
                   ),
                 if (box.maxWidth > 450) ...[
@@ -1421,16 +1534,18 @@ class _ShellState extends State<Shell> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              if (cx.ready)
-                Offstage(
-                  offstage: !isWork,
-                  child: Workbench(
-                    mode: isWork ? panel : 'terminal',
-                    cwd: cx.cwd,
-                    run: run,
-                    onQuote: quote,
-                  ),
+              if (cx.ready && panel == 'terminal')
+                TerminalPane(tabs: shellTabs, cwd: cx.cwd, onQuote: quote),
+              Offstage(
+                key: const ValueKey('workbench'),
+                offstage: !cx.ready || !isWork || panel == 'terminal',
+                child: Workbench(
+                  mode: (cx.ready && isWork) ? panel : 'hidden',
+                  cwd: cx.cwd,
+                  run: run,
+                  onQuote: quote,
                 ),
+              ),
               if (panel == 'browser') BrowserPane(onQuote: quote),
               if (!cx.ready && isWork)
                 Center(
@@ -1535,6 +1650,32 @@ class _ShellState extends State<Shell> {
           const SingleActivator(LogicalKeyboardKey.keyN, control: true):
               newChat,
           const SingleActivator(LogicalKeyboardKey.keyK, control: true): search,
+          const SingleActivator(
+            LogicalKeyboardKey.keyE,
+            control: true,
+            shift: true,
+          ): () =>
+              setPanel('files'),
+          const SingleActivator(
+            LogicalKeyboardKey.keyG,
+            control: true,
+            shift: true,
+          ): () =>
+              setPanel('git'),
+          const SingleActivator(
+            LogicalKeyboardKey.keyT,
+            control: true,
+            shift: true,
+          ): () async {
+            setPanel('terminal');
+            if (cx.ready) {
+              try {
+                await shellTabs.create(cx.cwd);
+              } catch (e) {
+                toast(error(e));
+              }
+            }
+          },
           const SingleActivator(LogicalKeyboardKey.keyB, control: true): () =>
               setState(() => side = !side),
           const SingleActivator(

@@ -3,8 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-/// A short-lived shell runs in the selected workspace. Only the terminal field
-/// supplies raw commands. File names and document bytes travel as encoded data.
+/// File service requests travel via stdin, avoiding command-line size limits.
 class Workbench extends StatefulWidget {
   const Workbench({
     super.key,
@@ -20,116 +19,8 @@ class Workbench extends StatefulWidget {
   State<Workbench> createState() => _WorkbenchState();
 }
 
-const _editorLimit = 28 * 1024;
-
-// The directory fd is held from the first path traversal through rename. Do not
-// traverse symlinks, open devices, silently clip content, or update in place.
-const _fileCode = r'''
-import base64, hashlib, json, os, stat, sys, fcntl, secrets
-def reply(**fields):
-    print("CPFILES1:"+json.dumps(fields,ensure_ascii=True,separators=(",",":"))+":END")
-def check(test,msg):
-    if not test: raise ValueError(msg)
-def valid(name):
-    return name not in ("", ".", "..") and "/" not in name and "\0" not in name
-def read_document(fd):
-    a=os.fstat(fd)
-    check(stat.S_ISREG(a.st_mode),"仅能打开普通文件")
-    check(a.st_size<=180*1024,"此文件超过 180 KiB，请在终端查看")
-    os.lseek(fd,0,0)
-    data=os.read(fd,a.st_size+1)
-    b=os.fstat(fd)
-    check(len(data)==a.st_size and a.st_mtime_ns==b.st_mtime_ns and a.st_ctime_ns==b.st_ctime_ns,"文件已变化，请重新打开")
-    check(b"\0" not in data,"不支持二进制文件")
-    data.decode("utf-8","strict")
-    sig=hashlib.sha256(data+repr((a.st_dev,a.st_ino,a.st_mtime_ns,a.st_ctime_ns)).encode()).hexdigest()
-    return data,sig
-def run(q):
-    dflags=os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW
-    df=os.open(".",dflags)
-    for part in q["dir"]:
-        check(valid(part),"目录名无效")
-        nxt=os.open(part,dflags,dir_fd=df)
-        os.close(df)
-        df=nxt
-    op=q["op"]
-    if op=="list":
-        items=[]
-        with os.scandir(df) as scan:
-            for x in scan:
-                if not q["dot"] and x.name.startswith("."): continue
-                try:
-                    x.name.encode("utf-8")
-                    info=x.stat(follow_symlinks=False)
-                except (OSError, UnicodeError): continue
-                kind="d" if stat.S_ISDIR(info.st_mode) else "f" if stat.S_ISREG(info.st_mode) else "x"
-                items.append([x.name,kind,info.st_size])
-        items.sort(key=lambda r:(r[1]!="d",r[0].casefold()))
-        pos=min(q["pos"],max(0,(len(items)-1)//100*100))
-        return reply(entries=items[pos:pos+100],pos=pos,total=len(items))
-    name=q["file"]
-    check(valid(name),"文件名无效")
-    flags=os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK
-    if op=="create":
-        fd=os.open(name,os.O_EXCL|os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o644,dir_fd=df)
-    else:
-        check(stat.S_ISREG(os.stat(name,dir_fd=df,follow_symlinks=False).st_mode),"不能打开目录、设备或符号链接")
-        fd=os.open(name,flags,dir_fd=df)
-    if op=="write":
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        old=os.fstat(fd)
-        check(old.st_nlink==1 and old.st_uid==os.geteuid(),"请仅保存当前用户拥有的非硬链接文件")
-        check(not set(os.listxattr(fd))-{"security.selinux"},"含扩展属性的文件请用专用工具编辑")
-        def recheck():
-            current=os.stat(name,dir_fd=df,follow_symlinks=False)
-            check(os.path.samestat(current,old) and read_document(fd)[1]==q["sig"],"磁盘版本已变更。已保留草稿，请复制后重新打开文件")
-        recheck()
-        body=base64.b64decode(sys.argv[2],validate=True)
-        check(len(body)<=28672 and b"\0" not in body,"内容超出编辑限制")
-        body.decode("utf-8","strict")
-        tmp=".codexpad-"+secrets.token_hex(16)
-        t=os.open(tmp,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600,dir_fd=df)
-        swapped=False
-        try:
-            with os.fdopen(t,"wb") as stream:
-                stream.write(body)
-                stream.flush()
-                os.fchmod(stream.fileno(),old.st_mode&0o777)
-                os.fsync(stream.fileno())
-            recheck()
-            os.replace(tmp,name,src_dir_fd=df,dst_dir_fd=df)
-            swapped=True
-            os.fsync(df)
-        finally:
-            if not swapped:
-                try: os.unlink(tmp,dir_fd=df)
-                except FileNotFoundError: pass
-        os.close(fd)
-        fd=os.open(name,flags,dir_fd=df)
-    data,sig=read_document(fd)
-    if op=="write": check(data==body,"保存后文件再次变化，请重新核对")
-    reply(body=base64.b64encode(data).decode(),sig=sig)
-try:
-    run(json.loads(base64.b64decode(sys.argv[1])))
-except UnicodeError:
-    reply(error="仅能打开 UTF-8 文本文件")
-except FileExistsError:
-    reply(error="已存在同名文件")
-except FileNotFoundError:
-    reply(error="文件或目录已移动，请刷新")
-except BlockingIOError:
-    reply(error="文件正在被另一个进程编辑")
-except PermissionError:
-    reply(error="当前用户没有访问权限")
-except (OSError,ValueError) as err:
-    reply(error=str(err))
-''';
-
-class _Entry {
-  _Entry(this.input);
-  final String input;
-  String? output;
-}
+const _editorLimit = 2 * 1024 * 1024;
+const _runtime = MethodChannel('pad/runtime');
 
 class _Draft {
   _Draft(this.dir, this.name, this.sig, this.base, this.bom, this.crlf);
@@ -143,31 +34,21 @@ class _Draft {
 }
 
 class _Workspace {
-  final history = <_Entry>[];
   final dir = <String>[];
-  final console = TextEditingController();
   final editor = TextEditingController();
-  final terminalScroll = ScrollController();
   List<dynamic> entries = [];
-  int cursor = 0, pos = 0, total = 0;
-  String unsent = '', error = '', gitError = '', git = '';
-  bool shell = false,
-      files = false,
-      hidden = false,
-      scanned = false,
-      gitBusy = false;
+  int pos = 0, total = 0;
+  String error = '', gitError = '', git = '';
+  bool files = false, hidden = false, scanned = false, gitBusy = false;
   bool staged = false, readOnly = false;
   _Draft? file;
   void dispose() {
-    console.dispose();
     editor.dispose();
-    terminalScroll.dispose();
   }
 }
 
 class _WorkbenchState extends State<Workbench> {
   final _workspaces = <String, _Workspace>{};
-  final _commandFocus = FocusNode();
   late _Workspace w;
   Color get subdued => Theme.of(context).colorScheme.onSurfaceVariant;
   Color get stroke => Theme.of(context).dividerColor.withValues(alpha: .24);
@@ -200,7 +81,6 @@ class _WorkbenchState extends State<Workbench> {
 
   @override
   void dispose() {
-    _commandFocus.dispose();
     for (final s in _workspaces.values) {
       s.dispose();
     }
@@ -319,245 +199,18 @@ class _WorkbenchState extends State<Workbench> {
       child: switch (widget.mode) {
         'files' => w.file == null ? _files() : _editor(),
         'git' => _gitView(),
-        _ => _terminal(),
+        _ => const SizedBox.shrink(),
       },
     );
   }
 
-  void _scroll(_Workspace s) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && s == w && s.terminalScroll.hasClients) {
-        s.terminalScroll.jumpTo(s.terminalScroll.position.maxScrollExtent);
-      }
-    });
-  }
-
-  Future<void> _run(_Workspace s) async {
-    final input = s.console.text;
-    if (input.trim().isEmpty || s.shell) return;
-    if (utf8.encode(input).length > 48000) {
-      _notice('命令超过输入上限');
-      return;
-    }
-    s.console.clear();
-    s.unsent = '';
-    if (input.trim() == 'clear') {
-      setState(() {
-        s.history.clear();
-        s.cursor = 0;
-      });
-      return;
-    }
-    final entry = _Entry(input);
-    s.history.add(entry);
-    if (s.history.length > 80) s.history.removeAt(0);
-    s.cursor = s.history.length;
-    s.shell = true;
-    _paint(s);
-    _scroll(s);
-    _commandFocus.requestFocus();
-    try {
-      entry.output = await widget.run(input);
-    } catch (e) {
-      entry.output = e.toString();
-    }
-    var budget = 450000;
-    for (final r in s.history.reversed) {
-      budget -= r.input.length + (r.output?.length ?? 0);
-      if (budget < 0 && r != entry) r.output = '较早的长输出已回收';
-    }
-    s.shell = false;
-    _paint(s);
-    _scroll(s);
-  }
-
-  void _move(int step) {
-    if (w.history.isEmpty) return;
-    if (w.cursor == w.history.length) w.unsent = w.console.text;
-    w.cursor = (w.cursor + step).clamp(0, w.history.length).toInt();
-    final v = w.cursor == w.history.length
-        ? w.unsent
-        : w.history[w.cursor].input;
-    w.console.value = TextEditingValue(
-      text: v,
-      selection: TextSelection.collapsed(offset: v.length),
-    );
-  }
-
-  Widget _terminal() {
-    final s = w;
-    String output() =>
-        s.history.map((e) => '\$ ${e.input}\n${e.output ?? "…"}').join('\n');
-    return Column(
-      children: [
-        _bar('Bash  ·  ${widget.cwd}', [
-          _btn(
-            Icons.copy_rounded,
-            '复制终端记录',
-            s.history.isEmpty ? null : () => _copy(output()),
-          ),
-          _btn(
-            Icons.delete_sweep_outlined,
-            '清屏',
-            s.shell || s.history.isEmpty
-                ? null
-                : () => setState(() {
-                    s.history.clear();
-                    s.cursor = 0;
-                  }),
-          ),
-        ]),
-        if (s.shell) _progress,
-        Expanded(
-          child: s.history.isEmpty
-              ? _empty(
-                  Icons.terminal_rounded,
-                  '在当前项目执行单次命令\n用 ↑ ↓ 浏览历史，连续操作可用 && 连接',
-                )
-              : ListView.builder(
-                  controller: s.terminalScroll,
-                  itemCount: s.history.length,
-                  padding: const EdgeInsets.only(
-                    left: 12,
-                    right: 10,
-                    top: 9,
-                    bottom: 12,
-                  ),
-                  itemBuilder: (context, index) {
-                    final row = s.history[index],
-                        text = rowOutput(s.history[index]);
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: SelectableText(
-                                  '\$ ${row.input}',
-                                  style: mono.copyWith(
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ),
-                              _btn(
-                                Icons.history,
-                                '带回输入框',
-                                () => _moveTo(s, index),
-                              ),
-                              _btn(
-                                Icons.copy_outlined,
-                                '复制命令与结果',
-                                () => _copy(text),
-                              ),
-                              _btn(
-                                Icons.arrow_outward_rounded,
-                                '引用到对话',
-                                row.output == null
-                                    ? null
-                                    : () => _share('终端 · ${widget.cwd}', text),
-                              ),
-                            ],
-                          ),
-                          if (row.output != null && row.output!.isNotEmpty)
-                            SelectableText(
-                              row.output!,
-                              style: mono.copyWith(color: subdued),
-                            ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-        ),
-        Container(
-          decoration: BoxDecoration(
-            border: Border(top: BorderSide(color: stroke)),
-          ),
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
-          child: Row(
-            children: [
-              const SizedBox(width: 3),
-              Text(
-                r'$',
-                style: mono.copyWith(
-                  color: accent,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Focus(
-                  onKeyEvent: (_, e) {
-                    if (e is KeyUpEvent || s.console.value.composing.isValid)
-                      return KeyEventResult.ignored;
-                    if (e.logicalKey == LogicalKeyboardKey.arrowUp) {
-                      _move(-1);
-                      return KeyEventResult.handled;
-                    }
-                    if (e.logicalKey == LogicalKeyboardKey.arrowDown) {
-                      _move(1);
-                      return KeyEventResult.handled;
-                    }
-                    return KeyEventResult.ignored;
-                  },
-                  child: TextField(
-                    controller: s.console,
-                    focusNode: _commandFocus,
-                    style: mono,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: (_) => _run(s),
-                    decoration: const InputDecoration(
-                      isDense: true,
-                      border: InputBorder.none,
-                      hintText: '输入命令',
-                    ),
-                  ),
-                ),
-              ),
-              _btn(
-                Icons.keyboard_arrow_up_rounded,
-                '上一条',
-                s.history.isEmpty ? null : () => _move(-1),
-              ),
-              _btn(
-                Icons.keyboard_arrow_down_rounded,
-                '下一条',
-                s.cursor >= s.history.length ? null : () => _move(1),
-              ),
-              _btn(
-                Icons.arrow_circle_right_rounded,
-                '执行命令',
-                s.shell ? null : () => _run(s),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  String rowOutput(_Entry e) => '\$ ${e.input}\n${e.output ?? "…"}';
-  void _moveTo(_Workspace s, int index) {
-    _move(index - s.cursor);
-    _commandFocus.requestFocus();
-  }
-
   Future<Map<String, dynamic>> _fileAction(Map<String, dynamic> q) async {
-    final body = q.remove('body') as String? ?? '';
-    if (!RegExp(r'^[a-zA-Z0-9+/=]*$').hasMatch(body))
-      throw const FormatException('文件编码错误');
-    final arg = base64Encode(utf8.encode(jsonEncode(q)));
-    final code = "python3 -I -c '$_fileCode' $arg '$body'";
-    if (code.length > 50000) throw const FormatException('文件路径或内容过长');
-    final raw = await widget.run(code);
-    final a = raw.lastIndexOf('CPFILES1:'), b = raw.lastIndexOf(':END');
-    if (a < 0 || b <= a)
-      throw FormatException('未收到完整结果，请刷新核对。${raw.length < 320 ? raw : ""}');
-    final v = jsonDecode(raw.substring(a + 9, b)) as Map<String, dynamic>;
+    final raw = await _runtime.invokeMethod<String>('workspace', {
+      'cwd': widget.cwd,
+      'json': jsonEncode(q),
+    });
+    if (raw == null) throw const FormatException('文件服务没有返回数据');
+    final v = jsonDecode(raw) as Map<String, dynamic>;
     if (v.containsKey('error')) throw FormatException(v['error'].toString());
     return v;
   }
@@ -795,7 +448,7 @@ class _WorkbenchState extends State<Workbench> {
       ),
     ];
     if (payload.length > _editorLimit) {
-      _notice('编辑保存上限为 28 KiB，草稿已保留');
+      _notice('编辑保存上限为 2 MiB，草稿已保留');
       return;
     }
     s.error = '';
@@ -928,7 +581,7 @@ class _WorkbenchState extends State<Workbench> {
             width: double.infinity,
             child: Text(
               'UTF-8${f.bom ? " BOM" : ""}   ·   ${f.crlf ? "CRLF" : "LF"}   ·   ${s.readOnly
-                  ? "超过 28 KiB，仅供查看"
+                  ? "超过 2 MiB，仅供查看"
                   : f.changed
                   ? "尚未保存"
                   : "已同步"}',

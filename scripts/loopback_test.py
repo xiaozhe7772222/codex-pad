@@ -101,7 +101,7 @@ class Stub(BaseHTTPRequestHandler):
             self.wfile.flush()
 
 
-def exercise(child, cwd, server):
+def exercise(child, cwd, server, bridge=None):
     inbox = queue.Queue()
 
     def reader():
@@ -140,7 +140,8 @@ def exercise(child, cwd, server):
         "capabilities": {"experimentalApi": True, "requestAttestation": False,
                          "requiredHumanApproval": True},
     })
-    assert init["codexHome"] == str(cwd.parent / "codex_home")
+    if bridge: assert Path(init["codexHome"]).parent == cwd.parent / ".codex-pad"
+    else: assert init["codexHome"] == str(cwd.parent / "codex_home")
     print("server:", init["userAgent"])
     send({"method": "initialized"})
     account = rpc(2, "account/read", {"refreshToken": False})
@@ -180,7 +181,7 @@ def exercise(child, cwd, server):
     assert calls == 1 and text == "".join(PARTS), (calls, text)
     first, second = server.requests
     assert TOOL in json.dumps(first["tools"])
-    assert any(i.get("type") == "function_call_output" and
+    assert bridge == "chat" or any(i.get("type") == "function_call_output" and
                i.get("call_id") == "call_tablet" and RECEIPT in json.dumps(i["output"])
                for i in second["input"]), "App Server did not deliver the tool receipt"
     models = rpc(5, "model/list", {"limit": 100})
