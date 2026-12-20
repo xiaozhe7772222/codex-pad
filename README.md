@@ -1,4 +1,4 @@
-# Codex Pad 0.2.0 · 开发交接版
+# Codex Pad 0.2.1 · 开发交接版
 
 面向已开启 KernelSU 的 ARM64 一加平板的本地开发预览版。软件包名为 dev.codexpad.app。这是独立开发的客户端，与 OpenAI 的官方 Android 应用分开。应用、命令、项目、浏览器和 Codex CLI 都在平板上运行。在线模型推理需要可用网络和自己的账户。
 
@@ -7,13 +7,20 @@
 1. 在 KernelSU 中给 Codex Pad 授予超级用户权限。若应用在授权前已经运行，彻底退出后重开。点击「连接环境」，左下角出现绿色「Ubuntu · 本地」表示服务已连接。首次安装从 APK 解包，预留至少 2 GB 空闲空间。
 2. 点设置里的「离线自检」，核对 Python 命令并点「仅批准这一次」。真实 Codex CLI 由本机模拟的 Responses 服务驱动，Flutter 处理命令申请，Python 实际计算 6 × 7，收到 42 后验证回执。自检用单独的临时目录、临时账户目录和仅回环网络。拒绝会终止自检。
 3. 点项目旁的文件夹加号，新项目自动初始化 Git main 分支。用文件面板新建 hello.py，写入下方代码，点保存。终端输入 python3 hello.py，Git 面板可看工作区状态。验证平板已有示例项目 PadLab。
-4. 在手动终端运行 python3 -m http.server 5173 --bind 127.0.0.1，随即切到浏览器点 :5173 预览当前项目。只在可信项目使用。手动 PTY 在切换面板时可继续运行。回到终端按 Ctrl+C 结束服务。
+4. 打开一个具体项目并新建对话，试试「做一个离线互动网页，写到 public/index.html，运行后在内置浏览器打开」。核对每条命令再选「允许一次」。模型调用 codexpad_preview 后，应用启动本地预览并打开分栏，文件面板和浏览器也有手动预览入口。旧对话可能没有新工具，请在相同项目中新建对话。需要自行管理服务器时仍可从手动终端操作。
 5. 自定义服务在设置的「模型服务」中选择 Chat Completions 或 Responses，核对 HTTPS 基础地址，在平板输入密钥和模型 ID。读取列表成功仅表示可以访问模型列表。模型服务将收到发送的提示词、引用内容及工具回执。
 6. 官方登录时点设置里的「设备码登录」，在系统浏览器完成授权再返回。也可点「使用 OpenAI API 密钥」在设备上输入自己的密钥。密钥交由 Codex CLI 保管，API 使用可能产生费用。请勿把密钥或设备码发到对话中。退出账户后本地会话和工作区仍然保留。
 
 ```python
 print("Hello from Codex Pad!", 6 * 7)
 ```
+
+## 0.2.1 的工具调用与预览
+
+- Codex CLI 0.179 对部分模型名会选择带命名空间的工具协议。自定义 Chat 模式在本地启动、恢复会话和发起任务时使用 codexpad-chat 别名，让适配器收到普通函数定义。请求上游时仍使用用户配置的模型 ID。官方和自定义 Responses 路径不使用这个别名。
+- 预览工具仅有 open、status、stop 三种操作。scripts/preview.py 只监听本机回环地址，通过随机端口与随机路径提供当前项目 public/ 里的首页和受支持的资源。单文件最大 8 MiB，拒绝隐藏文件及链接。切勿将秘密放进 public/。预览不支持远端资源或后端 API。
+- PreviewHost.kt 管理进程，Browser.kt 限制请求，lib/browser.dart 等待内置浏览器页面加载。打开预览不授予模型读取、点击网页或操作 Android 的权限。加载回执不检验网页业务逻辑。用浏览器中的停止按钮结束预览。服务随宿主退出而结束。
+- codexpad_shell 每次审批等待 3 分钟，逾时不执行。仅批准已核对的命令。工具是否调用还取决于上游服务对函数调用的支持及模型选择。
 
 ## 代码导览
 
@@ -42,7 +49,7 @@ print("Hello from Codex Pad!", 6 * 7)
 - 在这台平板上非特权用户命名空间不可用，Codex 会报告 bubblewrap 警告。使用只读的内置工具策略，拒绝内置工具提权，项目命令通过 codexpad_shell 逐条审批。每次执行均新建挂载、PID 和网络命名空间，覆盖个人目录与临时目录，不连接外网。可修改整个 /workspace，请仔细检查命令。手动终端可联网，可读写个人目录。chroot 与 Android 共享内核，不保证隔离恶意代码。避免运行不可信程序。
 - 仅支持 Android 主用户 0 和当前 KernelSU BusyBox 路径。卸载 APK 不会自动移除独立目录。升级应使用同一签名覆盖安装，先备份项目与本地资料。重装如遇 UID 变化将拒绝启动。尚无自动迁移及一键清理功能。
 - Agent 命令逐次启动，单条限时 45 秒。手动 PTY 在应用断开或进程结束后可能终止。编辑器支持 2 MiB 以内的 UTF-8 文本。未保存的标签仅在当前应用会话内保留，切换面板后仍可回到草稿。更新应用前先保存。
-- 模型、账户与网站内容受网络和服务可用性影响。验证期间登录站点的根路径 HEAD 请求返回 403，ChatGPT 和 API 连接超时。未登录真实账号，未验证在线推理、真实模型驱动的跨应用操作及付费调用。没有启用系统无障碍或访问其他应用的数据。
+- 已用第三方 Chat 模型在原机验证网页创建、命令审批和自动预览。官方账号登录、真实 Responses 推理与模型驱动的跨应用操作未做本轮在线验收。
 - 本机开发预览版。第三方许可及对外分发前的检查事项见构建说明。
 
 ## 回归检查
@@ -55,9 +62,9 @@ source scripts/build-env.sh
 "$D" analyze lib test
 flutter --no-version-check test --no-pub -r expanded
 python3 -B scripts/test_workspace.py -v
-unshare -n -- bash -c 'ip link set lo up && python3 -B scripts/test_provider.py -v'
+unshare -n -- bash -c 'ip link set lo up && python3 -B scripts/test_provider.py -v && python3 -B scripts/test_preview.py -v'
 ```
 
-若开发系统无 ip 命令，请用交接包 tools 下的 Enter-Pad.ps1 加 -LoopbackOnly 进入隔离环境，直接运行最后一条中的 Python 命令。详情见交接包的验证记录。第三方真实推理、官方登录、Android 跨应用控制与更新构建的真机流程另行验收。
+若开发系统无 ip 命令，请用交接包 tools 下的 Enter-Pad.ps1 加 -LoopbackOnly 进入隔离环境，直接运行最后一条中的 Python 命令。详情见交接包的验证记录。真实 Chat 的验收方法及边界见交接包的 docs/STATUS.md。
 
 third_party/re_editor 基于 0.10.0，保留其许可证。对延时光标闪烁加入可取消的计时器，避免组件销毁后触发回调。

@@ -10,7 +10,7 @@ $B mount -t devpts -o newinstance,ptmxmode=0666,mode=620,gid=5 devpts "$R/dev/pt
 $B mount -o bind "$R/dev/pts/ptmx" "$R/dev/ptmx"
 U=$($B stat -c %u /data/user/0/dev.codexpad.app)
 [ "$U" -ge 10000 ] && [ "$U" = "$($B stat -c %u "$R/workspace")" ] || { echo "工作区身份不一致，请检查安装" >&2; exit 67; }
-if [ "$1" = workspace ] || [ "$1" = agent ] || [ "$1" = check ] || [ "$1" = calc ]; then
+if [ "$1" = preview ] || [ "$1" = workspace ] || [ "$1" = agent ] || [ "$1" = check ] || [ "$1" = calc ]; then
   [ "$$" = 1 ] || exit 68
   if [ "$1" = check ] || [ "$1" = calc ]; then
     $B mount -t tmpfs -o mode=0700,uid="$U",gid="$U",size=32m,nosuid,nodev tmpfs "$R/workspace"
@@ -27,6 +27,7 @@ umask 077
 mkdir -p "$CODEX_HOME"
 cd /workspace
 case "$1" in
+ preview) cwd=$(printf %s "$3" | base64 -d); cd -- "$cwd"; case "$(pwd -P)" in /workspace|/workspace/*) ;; *) exit 66;; esac; [ "$(pwd -P)" = "$cwd" ] || exit 66; exec python3 -I -u -c "$(printf %s "$2" | base64 -d)" ;;
  pty) exec python3 -I -u -c "$(printf %s "$2" | base64 -d)" "$3" "$4" "$5" ;;
  workspace) cwd=$(printf %s "$3" | base64 -d); cd -- "$cwd"; case "$(pwd -P)" in /workspace|/workspace/*) ;; *) exit 66;; esac; exec timeout -k 1 40 python3 -I -c "$(printf %s "$2" | base64 -d)" ;;
  check) exec timeout -k 2 210 python3 -I -c "$(printf %s "$2" | base64 -d)" --ui /opt/openai/bin/codex ;;

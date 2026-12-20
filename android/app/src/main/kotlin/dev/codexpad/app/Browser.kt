@@ -19,11 +19,12 @@ import org.json.JSONObject
 import java.util.UUID
 
 /** Native tabs outlive panel layout changes, but browser grants never do. */
-class Browser(private val activity: Activity, engine: FlutterEngine) {
-    private class Tab(val id: Int, val web: WebView) {
+class Browser(private val activity: Activity, engine: FlutterEngine, private val previewUrl: () -> String?) {
+    private class Tab(val id: Int, val web: WebView,val preview:String?=null) {
         var address = ""
         var title = ""
         var error = ""
+        var finished = false
         var progress = 100
         var allowed = false
     }
@@ -142,14 +143,15 @@ class Browser(private val activity: Activity, engine: FlutterEngine) {
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    private fun createPage(grant: Boolean = false): Tab {
+    private fun createPage(grant: Boolean = false,preview:String?=null): Tab {
         require(pages.size < 8) { "最多同时打开 8 个标签页" }
         val web = WebView(activity)
-        val tab = Tab(++next, web)
+        val tab = Tab(++next, web,preview)
         tab.allowed = grant
         web.settings.apply {
             javaScriptEnabled = true
-            domStorageEnabled = true
+            domStorageEnabled = preview==null
+            if(preview!=null)cacheMode=WebSettings.LOAD_NO_CACHE
             allowFileAccess = false
             allowContentAccess = false
             javaScriptCanOpenWindowsAutomatically = false
@@ -180,7 +182,17 @@ class Browser(private val activity: Activity, engine: FlutterEngine) {
             }
         }
         web.webViewClient = object : WebViewClient() {
+            private fun local(url:String):Boolean {
+                val entry=tab.preview ?: return true
+                return entry==previewUrl() && url.startsWith(entry.substringBeforeLast('/')+"/")
+            }
+            override fun shouldInterceptRequest(view:WebView,request:WebResourceRequest):WebResourceResponse? {
+                if(tab.preview!=null && !local(request.url.toString()))
+                    return WebResourceResponse("text/plain","utf-8",403,"Blocked",emptyMap(),java.io.ByteArrayInputStream(byteArrayOf()))
+                return null
+            }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if(!local(request.url.toString()))return true
                 if (!request.isForMainFrame || validUrl(request.url.toString())) return false
                 tab.error = "已阻止非 HTTPS 或不受支持的链接"
                 publish()
@@ -188,12 +200,13 @@ class Browser(private val activity: Activity, engine: FlutterEngine) {
             }
             override fun onPageStarted(view: WebView, url: String?, icon: Bitmap?) {
                 if (selected == tab.id) invalidateSnapshot()
-                if (!validUrl(url.orEmpty())) {
+                if (!validUrl(url.orEmpty()) || !local(url.orEmpty())) {
                     view.stopLoading()
                     tab.error = "此地址无法在浏览器中打开"
                     publish()
                     return
                 }
+                tab.finished=false
                 tab.address = url.orEmpty()
                 tab.error = ""
                 publish()
@@ -204,8 +217,15 @@ class Browser(private val activity: Activity, engine: FlutterEngine) {
                 publish()
             }
             override fun onPageFinished(view: WebView, url: String?) {
+                tab.finished=url==tab.address && tab.error.isEmpty()
                 tab.progress = 100
                 publish()
+            }
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                if(request.isForMainFrame && tab.preview!=null) {
+                    tab.error="本地预览 HTTP "+response.statusCode
+                    publish()
+                }
             }
             override fun onReceivedError(view: WebView, req: WebResourceRequest, error: WebResourceError) {
                 if (!req.isForMainFrame) return
@@ -230,7 +250,7 @@ class Browser(private val activity: Activity, engine: FlutterEngine) {
             "tabs" to pages.map { mapOf("id" to it.id, "title" to it.title, "url" to it.address) },
             "id" to selected, "url" to t.address, "error" to t.error, "progress" to t.progress,
             "canBack" to t.web.canGoBack(), "canForward" to t.web.canGoForward(),
-            "allowed" to t.allowed, "pending" to evaluating
+            "finished" to t.finished, "preview" to (t.preview!=null), "allowed" to t.allowed, "pending" to evaluating
         )
     }
 
@@ -259,6 +279,23 @@ class Browser(private val activity: Activity, engine: FlutterEngine) {
             require(!evaluating) { "页面有未完成的操作，等待结果后重新观察" }
         } else if (action != "state") revoke()
         when (action) {
+            "preview" -> {
+                val url=previewUrl() ?: error("本地预览已停止")
+                require(args["url"]==url && validUrl(url)) { "当前预览地址已失效" }
+                val existing=pages.firstOrNull { it.preview!=null }
+                if(existing!=null)close(existing.id)
+                val dest = if(pages.size==1 && current.address.isBlank() && current.preview==null) {
+                    val blank=pages.removeAt(0)
+                    destroy(blank)
+                    createPage(preview=url)
+                } else createPage(preview=url)
+                dest.address=url
+                dest.progress=1
+                dest.web.loadUrl(url)
+            }
+            "dismissPreview" -> {
+                pages.firstOrNull { it.preview==args["url"] && it.preview!=null }?.let{close(it.id)}
+            }
             "state" -> Unit
             "allow" -> {
                 require(visible() && !evaluating) { "请等待浏览器就绪" }
@@ -267,7 +304,7 @@ class Browser(private val activity: Activity, engine: FlutterEngine) {
             "open" -> {
                 val url = args["url"]?.toString()?.trim().orEmpty()
                 require(validUrl(url)) { "使用 HTTPS 或本机、局域网 HTTP 地址" }
-                val dest = if (args["newTab"] == true) createPage(agent) else tab
+                val dest = if (args["newTab"] == true || tab.preview!=null) createPage(agent) else tab
                 invalidateSnapshot()
                 dest.address = url
                 dest.error = ""

@@ -37,6 +37,9 @@ class MainActivity : FlutterActivity() {
     @Volatile private var closed=false
     private val root="/data/local/dev.codexpad.app/v1"
     private val bb="/data/adb/ksu/bin/busybox"
+    private val previews=PreviewHost {cwd->
+        runtime("preview "+b64(asset("preview.py"))+" "+b64(cwd),true)
+    }
     private val profiles by lazy { ProviderVault(this) }
     private val prefs by lazy { getSharedPreferences("pad", MODE_PRIVATE) }
     private fun stage(s:String) { main.post { if (!closed) bus.invokeMethod("stage",s) } }
@@ -47,7 +50,7 @@ class MainActivity : FlutterActivity() {
     private fun runtime(args:String, merge:Boolean=false):Process =
         shell("exec $bb unshare "+(when(args.substringBefore(" ")){
             "agent","check","calc","workspace" -> "-mpnf"
-            "pty","provider","probe","server" -> "-mpf"
+            "pty","provider","probe","server","preview" -> "-mpf"
             else -> "-m"
         })+" --propagation private /system/bin/sh -c "+quote(asset("run-linux.sh"))+" pad "+args,merge)
     private fun result(p:Process, seconds:Long):String {
@@ -87,6 +90,7 @@ class MainActivity : FlutterActivity() {
     private fun detach() {
         val p=server
         server=null
+        previews.stop()
         if(p!=null) { runCatching {p.outputStream.close()}; if(p.isAlive) p.destroy() }
         main.post { if(server==null)stopService(Intent(this, SessionService::class.java)) }
     }
@@ -181,7 +185,7 @@ class MainActivity : FlutterActivity() {
             runtime("pty "+b64(asset("terminal.py"))+" "+b64(cwd)+" "+cols+" "+rows,true)
         }
         registerCheck(engine)
-        Browser(this,engine)
+        Browser(this,engine) { previews.url }
         DeviceTools(this,engine)
         bus=MethodChannel(engine.dartExecutor.binaryMessenger,"pad/runtime")
         bus.setMethodCallHandler { c,r ->
@@ -206,6 +210,11 @@ class MainActivity : FlutterActivity() {
                     val p=remote("probe",profiles.draft(c.arguments as Map<*,*>))
                     p.outputStream.close()
                     result(p,25)
+                }
+                "preview" -> {
+                    val action=c.argument<String>("action").orEmpty()
+                    val cwd=c.argument<String>("cwd").orEmpty()
+                    call(control,r) { previews.request(action,cwd){ !closed && server?.isAlive==true } }
                 }
                 "workspace" -> {
                     val cwd=c.argument<String>("cwd").orEmpty()

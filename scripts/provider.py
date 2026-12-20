@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 MAX = 16 * 1024 * 1024
-ALLOWED = {'codexpad_shell','codexpad_browser','codexpad_android','codexpad_project'}
+ALLOWED = {'codexpad_shell','codexpad_browser','codexpad_android','codexpad_project','codexpad_preview'}
 def encode(obj):
     return json.dumps(obj, ensure_ascii=False, separators=(',',':')).encode('utf8')
 
@@ -317,7 +317,10 @@ def serve(p,binary):
     with Adapter(p) as server:
         threading.Thread(target=server.serve_forever,daemon=True).start()
         opts={
-            'model':p['model'],'model_provider':'codexpad',
+            # CLI 0.179 selects the namespaced code-mode protocol for some model
+            # names. Chat needs flat functions. The upstream model stays in p.
+            'model':'codexpad-chat' if p['mode']=='chat' else p['model'],
+            'model_provider':'codexpad',
             'model_providers.codexpad.name':'Codex Pad',
             'model_providers.codexpad.base_url':'http://127.0.0.1:'+str(server.server_port)+'/v1',
             'model_providers.codexpad.env_key':'PAD_LOOPBACK_TOKEN',

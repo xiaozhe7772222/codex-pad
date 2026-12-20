@@ -131,6 +131,7 @@ class _ShellState extends State<Shell> {
         await host.invokeMethod('send', s);
       },
       browserTool: browserTool,
+      previewTool: (action, _) => _preview(action, fromAgent: true),
       runShell: (cwd, command) async =>
           await host.invokeMethod<String>('agentRun', {
             'cwd': cwd,
@@ -188,6 +189,7 @@ class _ShellState extends State<Shell> {
       }
       if (projects.contains(p['cwd'])) cx.cwd = p['cwd'];
       profile = await ModelProfile.read();
+      cx.chatAdapter = profile.enabled && profile.mode == "chat";
       if (!mounted) return;
       officialModel = p['model'] ?? '';
       cx.model = profile.enabled ? profile.model : officialModel;
@@ -226,6 +228,12 @@ class _ShellState extends State<Shell> {
 
   void changed() {
     if (!mounted) return;
+    if (!cx.ready && _previewURL != null) {
+      final url = _previewURL!;
+      _previewURL = null;
+      _previewCwd = null;
+      unawaited(dismissProjectPreview(url).catchError((_) {}));
+    }
     final stick = !feed.hasClients || feed.position.extentAfter < 120;
     setState(() {});
     if (stick) bottom();
@@ -258,6 +266,7 @@ class _ShellState extends State<Shell> {
     });
     try {
       profile = await ModelProfile.read();
+      cx.chatAdapter = profile.enabled && profile.mode == "chat";
       if (profile.enabled) cx.model = profile.model;
       final h = await host.invokeMethod<String>('start');
       if (!mounted) return;
@@ -366,6 +375,70 @@ class _ShellState extends State<Shell> {
     fullscreen = false;
     await cx.resume(t['id']);
     bottom();
+  }
+
+  String? _previewURL, _previewCwd;
+  bool _previewBusy = false;
+
+  Future<String> _preview(String action, {bool fromAgent = false}) async {
+    final cwd = cx.cwd;
+    if (_previewBusy) throw StateError('预览操作尚未完成。');
+    if (!cx.ready || (fromAgent && !cx.busy)) throw StateError('当前会话不可用。');
+    if (action == 'open' &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed)
+      throw StateError('请回到应用前台再预览。');
+    final session = cx.threadId;
+    bool current() =>
+        mounted &&
+        cx.ready &&
+        cx.cwd == cwd &&
+        (!fromAgent || (cx.busy && cx.threadId == session));
+    final args = {'cwd': cwd, 'action': action};
+    setState(() => _previewBusy = true);
+    try {
+      final result = await host.invokeMapMethod('preview', args);
+      if (action == 'status')
+        return result?['running'] == true ? '当前项目的本地预览正在运行。' : '当前项目没有运行中的预览。';
+      if (action == 'stop') {
+        if (_previewURL != null && _previewCwd == cwd) {
+          final old = _previewURL!;
+          _previewCwd = null;
+          _previewURL = null;
+          await dismissProjectPreview(old);
+        }
+        return '当前项目的本地预览已停止。';
+      }
+      final url = result?['url'] as String?;
+      if (url == null) throw StateError('本地服务没有返回预览地址');
+      try {
+        if (!current()) throw StateError('当前项目或任务已切换。');
+        _previewURL = url;
+        _previewCwd = cwd;
+        setPanel('browser');
+        await openProjectPreview(url, () => current() && panel == 'browser');
+        return '已在内置浏览器中打开 public/index.html，页面已加载。只开放本地预览，未授权读取网页或操作其他标签页。';
+      } catch (_) {
+        try {
+          await host.invokeMethod('preview', {'cwd': cwd, 'action': 'stop'});
+        } catch (_) {}
+        try {
+          await dismissProjectPreview(url);
+        } catch (_) {}
+        _previewURL = null;
+        _previewCwd = null;
+        rethrow;
+      }
+    } finally {
+      if (mounted) setState(() => _previewBusy = false);
+    }
+  }
+
+  Future<void> _manualPreview(String action) async {
+    try {
+      toast(await _preview(action));
+    } catch (e) {
+      toast(error(e));
+    }
   }
 
   void setPanel(String name) {
@@ -769,6 +842,7 @@ class _ShellState extends State<Shell> {
       cx.newChat();
       setState(() {
         profile = next;
+        cx.chatAdapter = profile.enabled && profile.mode == "chat";
         activeTitle = null;
         cx.model = profile.enabled ? profile.model : officialModel;
         cx.effort = '';
@@ -799,7 +873,7 @@ class _ShellState extends State<Shell> {
                     style: TextStyle(fontWeight: FontWeight.w600, fontSize: 20),
                   ),
                 ),
-                label('0.2.0', color: muted),
+                label('0.2.1', color: muted),
                 ico(Icons.close, '关闭', () => Navigator.pop(ctx)),
               ],
             ),
@@ -1026,7 +1100,7 @@ class _ShellState extends State<Shell> {
                         showLicensePage(
                           context: context,
                           applicationName: 'Codex Pad',
-                          applicationVersion: '0.2.0',
+                          applicationVersion: '0.2.1',
                         );
                       },
                       child: const Text('开源许可'),
@@ -1521,6 +1595,29 @@ class _ShellState extends State<Shell> {
                   ),
                 ),
               ),
+              if (cx.ready && (panel == 'files' || panel == 'browser')) ...[
+                if (_previewBusy)
+                  const SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else ...[
+                  ico(
+                    Icons.play_circle_outline,
+                    '预览项目 public/index.html',
+                    () => _manualPreview('open'),
+                    size: 19,
+                  ),
+                  if (_previewCwd == cx.cwd && _previewURL != null)
+                    ico(
+                      Icons.stop_circle_outlined,
+                      '停止项目预览',
+                      () => _manualPreview('stop'),
+                      size: 19,
+                    ),
+                ],
+              ],
               if (wide)
                 ico(
                   fullscreen ? Icons.close_fullscreen : Icons.open_in_full,

@@ -44,12 +44,14 @@ class Peer {
 
   Peer({
     LocalTool? web,
+    LocalTool? preview,
     LocalTool? device,
     Future<String> Function(String, String)? shell,
   }) {
     client = CodexClient(
       sendLine: write,
       browserTool: web,
+      previewTool: preview,
       deviceTool: device,
       runShell: shell,
     );
@@ -137,6 +139,75 @@ void main() {
     },
   );
 
+  test(
+    'custom Chat keeps real model label and uses flat tools for all CLI turns',
+    () async {
+      final p = Peer(
+        preview: (a, b) async => 'ok',
+        shell: (d, c) async => 'ok',
+      );
+      final c = p.client;
+      c.model = 'gpt-6.3-astra';
+      c.chatAdapter = true;
+      await p.start();
+      expect(c.model, 'gpt-6.3-astra');
+      expect(p.params('thread/start')['model'], 'codexpad-chat');
+      expect(p.params('turn/start')['model'], 'codexpad-chat');
+      final tools = p.params('thread/start')['dynamicTools'] as List;
+      expect(
+        tools.map((v) => v['name']),
+        containsAll(['codexpad_shell', 'codexpad_preview']),
+      );
+      final other = Peer();
+      other.client.chatAdapter = true;
+      await other.client.initialize();
+      await other.client.resume('chat');
+      expect(other.params('thread/resume')['model'], 'codexpad-chat');
+      final official = Peer();
+      official.client.model = 'gpt-6.3-astra';
+      await official.start();
+      expect(official.params('turn/start')['model'], 'gpt-6.3-astra');
+    },
+  );
+  test('preview is scoped to the current task, duplicate deliveries execute once, no arbitrary target', () async {
+    final actions = <String>[];
+    final p = Peer(
+      preview: (a, b) async {
+        actions.add(a);
+        return 'loaded';
+      },
+    );
+    await p.start();
+    const req = {
+      'callId': 'preview-1',
+      'tool': 'codexpad_preview',
+      'arguments': {'action': 'open'},
+    };
+    p.emit('item/tool/call', req, id: 'ok');
+    p.emit('item/tool/call', req, id: 'retry');
+    p.emit('item/tool/call', {
+      ...req,
+      'callId': 'preview-2',
+      'threadId': 'other',
+    }, id: 'stale');
+    p.emit('item/tool/call', {
+      ...req,
+      'callId': 'preview-3',
+      'arguments': {'action': 'open', 'url': 'https://example.com'},
+    }, id: 'url');
+    p.emit('item/tool/call', {
+      ...req,
+      'callId': 'preview-4',
+      'arguments': {'action': 'click'},
+    }, id: 'click');
+    await Future<void>.delayed(Duration.zero);
+    expect(actions, ['open']);
+    expect(p.result('ok')['success'], true);
+    expect(p.result('retry'), p.result('ok'));
+    for (final id in ['stale', 'url', 'click']) {
+      expect(p.result(id)['success'], false);
+    }
+  });
   const bash = {
     'callId': 'sh1',
     'tool': 'codexpad_shell',

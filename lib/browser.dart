@@ -31,6 +31,44 @@ Future<String> browserTool(String action, Map<String, dynamic> args) async {
   return value;
 }
 
+/// Trusted preview route. The native host checks the live process URL and
+/// confines the tab to its random local prefix. This grants no browser tools.
+Future<void> openProjectPreview(String url, bool Function() active) async {
+  if (!RegExp(r'^http://127\.0\.0\.1:[0-9]{1,5}/[a-f0-9]{32}/index\.html$')
+      .hasMatch(url)) {
+    throw StateError('预览地址无效');
+  }
+  bool shown() =>
+      active() &&
+      _owner?._foreground == true &&
+      _owner?._shown == true &&
+      _owner?._viewReady == true;
+  for (var n = 0; n < 65 && active() && !shown(); n++) {
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+  }
+  if (!shown()) throw StateError('请在前台打开浏览器后重试');
+  await pauseBrowser();
+  if (!shown()) throw StateError('预览已取消');
+  final started = await _channel.invokeMapMethod('preview', {'url': url});
+  final id = started?['id'];
+  if (id == null || started?['preview'] != true) throw StateError('未能创建预览标签页');
+  for (var n = 0; n < 90 && shown(); n++) {
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    if (!shown()) break;
+    final state = await _channel.invokeMapMethod('state');
+    if (state?['id'] != id || state?['url'] != url)
+      throw StateError('预览标签已切换。');
+    if ((state?['error'] ?? '').toString().isNotEmpty)
+      throw StateError('本地预览加载失败，请检查 public/index.html');
+    if (state?['progress'] == 100 && state?['finished'] == true) return;
+  }
+  throw StateError('未能确认页面加载完成。');
+}
+
+Future<void> dismissProjectPreview(String url) async {
+  await _channel.invokeMethod('dismissPreview', {'url': url});
+}
+
 Future<void> pauseBrowser() async {
   _owner?._granted = false;
   try {
@@ -577,7 +615,9 @@ class _BrowserPaneState extends State<BrowserPane> with WidgetsBindingObserver {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      _allowed ? (_pending ? '正在操作' : 'Agent 可操作') : '手动浏览',
+                      _allowed
+                          ? (_pending ? '正在操作' : 'Agent 可操作')
+                          : (_state['preview'] == true ? '本地预览' : '手动浏览'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(color: c.onSurfaceVariant, fontSize: 12),
