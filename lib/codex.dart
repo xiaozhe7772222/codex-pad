@@ -737,7 +737,11 @@ class CodexClient extends ChangeNotifier {
           [
             if (item['server'] != null) item['server'],
             item['tool'],
-            if (item['type']=='dynamicToolCall' && item['status']=='inProgress') '请求使用工具' else state,
+            if (item['type'] == 'dynamicToolCall' &&
+                item['status'] == 'inProgress')
+              '请求使用工具'
+            else
+              state,
             _map(item['error'])['message'],
           ].where((x) => _s(x).isNotEmpty).join(' · '),
         );

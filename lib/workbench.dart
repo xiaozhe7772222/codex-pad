@@ -1,5 +1,9 @@
 import 'dart:convert';
 
+import 'editor.dart';
+import 'git.dart';
+import 'workspace_service.dart';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -7,47 +11,41 @@ import 'package:flutter/services.dart';
 class Workbench extends StatefulWidget {
   const Workbench({
     super.key,
-    required this.run,
+    required this.onRun,
+    required this.onPanel,
     required this.mode,
     required this.cwd,
     required this.onQuote,
   });
-  final Future<String> Function(String command) run;
+  final Future<void> Function(String cwd, String command, String title) onRun;
+  final ValueChanged<String> onPanel;
   final String mode, cwd;
   final ValueChanged<String> onQuote;
   @override
-  State<Workbench> createState() => _WorkbenchState();
+  WorkbenchState createState() => WorkbenchState();
 }
 
 const _editorLimit = 2 * 1024 * 1024;
-const _runtime = MethodChannel('pad/runtime');
-
-class _Draft {
-  _Draft(this.dir, this.name, this.sig, this.base, this.bom, this.crlf);
-  final List<String> dir;
-  final String name;
-  String sig, base;
-  final bool bom, crlf;
-  String? text;
-  String get path => [...dir, name].join('/');
-  bool get changed => text != null && text != base;
-}
 
 class _Workspace {
+  _Workspace(String cwd) : service = WorkspaceService(cwd);
+  final WorkspaceService service;
   final dir = <String>[];
-  final editor = TextEditingController();
-  List<dynamic> entries = [];
+  final docs = <CodeBuffer>[];
+  final search = SearchState();
+  List entries = [];
   int pos = 0, total = 0;
-  String error = '', gitError = '', git = '';
-  bool files = false, hidden = false, scanned = false, gitBusy = false;
-  bool staged = false, readOnly = false;
-  _Draft? file;
+  String error = '';
+  bool files = false, hidden = false, scanned = false;
+  CodeBuffer? file;
   void dispose() {
-    editor.dispose();
+    for (final d in docs) {
+      d.dispose();
+    }
   }
 }
 
-class _WorkbenchState extends State<Workbench> {
+class WorkbenchState extends State<Workbench> {
   final _workspaces = <String, _Workspace>{};
   late _Workspace w;
   Color get subdued => Theme.of(context).colorScheme.onSurfaceVariant;
@@ -71,11 +69,10 @@ class _WorkbenchState extends State<Workbench> {
   }
 
   void _attach() {
-    w = _workspaces.putIfAbsent(widget.cwd, _Workspace.new);
+    w = _workspaces.putIfAbsent(widget.cwd, () => _Workspace(widget.cwd));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (widget.mode == 'files' && w.file == null && !w.files) _list(w);
-      if (widget.mode == 'git' && !w.gitBusy) _git(w);
     });
   }
 
@@ -197,22 +194,16 @@ class _WorkbenchState extends State<Workbench> {
     return Material(
       color: Colors.transparent,
       child: switch (widget.mode) {
-        'files' => w.file == null ? _files() : _editor(),
+        'files' => Column(
+          children: [
+            if (w.docs.isNotEmpty) _tabs(w),
+            Expanded(child: w.file == null ? _files() : _editor()),
+          ],
+        ),
         'git' => _gitView(),
         _ => const SizedBox.shrink(),
       },
     );
-  }
-
-  Future<Map<String, dynamic>> _fileAction(Map<String, dynamic> q) async {
-    final raw = await _runtime.invokeMethod<String>('workspace', {
-      'cwd': widget.cwd,
-      'json': jsonEncode(q),
-    });
-    if (raw == null) throw const FormatException('文件服务没有返回数据');
-    final v = jsonDecode(raw) as Map<String, dynamic>;
-    if (v.containsKey('error')) throw FormatException(v['error'].toString());
-    return v;
   }
 
   Future<void> _list(
@@ -227,7 +218,7 @@ class _WorkbenchState extends State<Workbench> {
     s.error = '';
     _paint(s);
     try {
-      final v = await _fileAction({
+      final v = await s.service({
         'op': 'list',
         'dir': path,
         'pos': page ?? s.pos,
@@ -248,15 +239,30 @@ class _WorkbenchState extends State<Workbench> {
     _paint(s);
   }
 
-  Future<void> _open(_Workspace s, String name, {bool create = false}) async {
+  Future<void> _open(
+    _Workspace s,
+    String name, {
+    List<String>? directory,
+    bool create = false,
+    bool reload = false,
+    int? line,
+    int col = 0,
+  }) async {
+    final dir = List.of(directory ?? s.dir);
+    final path = [...dir, name].join('/');
+    final prev = s.docs.where((f) => f.path == path).firstOrNull;
+    if (prev != null && !create && !reload) {
+      _show(s, prev, line: line, col: col);
+      return;
+    }
     if (s.files || s != w) return;
     s.files = true;
     s.error = '';
     _paint(s);
     try {
-      final v = await _fileAction({
+      final v = await s.service({
         'op': create ? 'create' : 'read',
-        'dir': s.dir,
+        'dir': dir,
         'file': name,
       });
       if (!mounted) return;
@@ -271,16 +277,20 @@ class _WorkbenchState extends State<Workbench> {
           original.contains('\r\n') &&
           !original.replaceAll('\r\n', '').contains('\n');
       final text = crlf ? original.replaceAll('\r\n', '\n') : original;
-      s.readOnly = bytes.length > _editorLimit;
-      s.file = _Draft(
-        List.of(s.dir),
-        name,
-        v['sig'] as String,
-        text,
-        bom,
-        crlf,
-      );
-      s.editor.text = text;
+      final doc = CodeBuffer(dir, name, v['sig'] as String, text, bom, crlf);
+      if (doc.editor.text != text) {
+        doc.dispose();
+        throw const FormatException('文件含混合或特殊换行符。请在终端中处理以保留原始格式。');
+      }
+      if (prev != null) {
+        s.docs[s.docs.indexOf(prev)] = doc;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          prev.dispose();
+        });
+      } else {
+        s.docs.add(doc);
+      }
+      _show(s, doc, line: line, col: col);
     } catch (e) {
       if (mounted && s == w) _notice(e.toString());
     }
@@ -288,17 +298,17 @@ class _WorkbenchState extends State<Workbench> {
     _paint(s);
   }
 
-  Future<void> _newFile(_Workspace s) async {
+  Future<void> _newFile(_Workspace s, {bool folder = false}) async {
     String value = '';
     final name = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('新建文本文件'),
+        title: Text(folder ? '新建文件夹' : '新建文本文件'),
         content: TextField(
           autofocus: true,
           onChanged: (v) => value = v,
           onSubmitted: (v) => Navigator.pop(context, v.trim()),
-          decoration: const InputDecoration(hintText: '文件名'),
+          decoration: InputDecoration(hintText: folder ? '目录名称' : '文件名'),
         ),
         actions: [
           TextButton(
@@ -312,8 +322,17 @@ class _WorkbenchState extends State<Workbench> {
         ],
       ),
     );
-    if (name != null && name.isNotEmpty && mounted && s == w)
-      _open(s, name, create: true);
+    if (name == null || name.isEmpty || !mounted || s != w) return;
+    if (!folder) {
+      await _open(s, name, create: true);
+      return;
+    }
+    try {
+      await s.service({'op': 'mkdir', 'dir': s.dir, 'file': name});
+      if (mounted && w == s) await _list(s, next: [...s.dir, name], page: 0);
+    } catch (e) {
+      _notice(e.toString());
+    }
   }
 
   Widget _files() {
@@ -324,6 +343,13 @@ class _WorkbenchState extends State<Workbench> {
         _bar(
           s.dir.isEmpty ? widget.cwd : s.dir.last,
           [
+            if (s.docs.isEmpty)
+              _btn(Icons.search, '项目搜索  Ctrl+Shift+F', s.files ? null : search),
+            _btn(
+              Icons.create_new_folder_outlined,
+              '新建文件夹',
+              s.files ? null : () => _newFile(s, folder: true),
+            ),
             _btn(
               Icons.note_add_outlined,
               '新建文本文件',
@@ -439,8 +465,8 @@ class _WorkbenchState extends State<Workbench> {
       : '${(bytes / 1048576).toStringAsFixed(1)} MiB';
   Future<void> _save(_Workspace s) async {
     final f = s.file;
-    if (f == null || s.files || !f.changed || s.readOnly) return;
-    final text = s.editor.text;
+    if (f == null || s.files || !f.changed) return;
+    final text = f.editor.text;
     final payload = <int>[
       if (f.bom) ...[239, 187, 191],
       ...utf8.encode(
@@ -456,7 +482,7 @@ class _WorkbenchState extends State<Workbench> {
     _paint(s);
     try {
       final encoded = base64Encode(payload);
-      final v = await _fileAction({
+      final v = await s.service({
         'op': 'write',
         'dir': f.dir,
         'file': f.name,
@@ -465,8 +491,7 @@ class _WorkbenchState extends State<Workbench> {
       });
       if (v['body'] != encoded)
         throw const FormatException('写回校验失败，请复制草稿并核对磁盘内容');
-      f.sig = v['sig'] as String;
-      f.base = text;
+      if (mounted) f.saved(text, v['sig'] as String);
       if (mounted && w == s) _notice('已保存并核对内容');
     } catch (e) {
       s.error = e.toString();
@@ -475,247 +500,450 @@ class _WorkbenchState extends State<Workbench> {
     _paint(s);
   }
 
-  Future<void> _back(_Workspace s) async {
-    if (s.files) return;
-    if (s.file?.changed == true) {
-      final leave = await showDialog<bool>(
+  int get dirtyCount => _workspaces.values.fold(
+    0,
+    (n, s) => n + s.docs.where((d) => d.dirty.value).length,
+  );
+
+  void _show(_Workspace s, CodeBuffer f, {int? line, int col = 0}) {
+    if (!mounted) return;
+    s.file = f;
+    s.error = '';
+    _paint(s);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || s != w || s.file != f || widget.mode != 'files') return;
+      f.go(
+        line ?? (f.editor.index2lineIndex(f.editor.selection.extentIndex) + 1),
+        line != null ? col : f.editor.selection.extentOffset,
+      );
+      if (line != null && f.dirty.value) _notice('当前文件有未保存更改，搜索行号来自磁盘版本');
+    });
+  }
+
+  Future<void> search() async {
+    final s = w;
+    final row = await showDialog<List>(
+      context: context,
+      builder: (context) => ProjectSearch(service: s.service, state: s.search),
+    );
+    if (!mounted || row == null || w != s) return;
+    await openPath(row[0] as String, line: row[1] as int, col: row[3] as int);
+  }
+
+  Future<void> openPath(String path, {int? line, int col = 0}) async {
+    final parts = path.split('/');
+    if (parts.any((p) => ['', '.', '..'].contains(p))) return;
+    final file = parts.removeLast();
+    if (widget.mode != 'files') widget.onPanel('files');
+    await _open(w, file, directory: parts, line: line, col: col);
+  }
+
+  void browse() {
+    if (w.files) return;
+    final dir = w.file?.dir;
+    w.file = null;
+    w.error = '';
+    _list(w, next: dir, page: dir == null ? w.pos : 0);
+  }
+
+  Future<bool> _confirm(
+    String title,
+    String description,
+    String button,
+  ) async =>
+      await showDialog<bool>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('放弃未保存的更改？'),
-          content: Text(s.file!.name),
+        builder: (d) => AlertDialog(
+          title: Text(title),
+          content: SingleChildScrollView(child: SelectableText(description)),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('继续编辑'),
+              onPressed: () => Navigator.pop(d, false),
+              child: const Text('取消'),
             ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('放弃更改'),
+            FilledButton(
+              onPressed: () => Navigator.pop(d, true),
+              child: Text(button),
             ),
           ],
         ),
-      );
-      if (leave != true || !mounted || s != w) return;
+      ) ==
+      true;
+
+  Future<void> _close(_Workspace s, CodeBuffer f) async {
+    if (s.files) return;
+    if (f.changed && !await _confirm('放弃未保存的更改？', f.path, '放弃并关闭')) return;
+    if (!mounted || w != s || s.files) return;
+    final index = s.docs.indexOf(f);
+    if (index < 0) return;
+    s.docs.removeAt(index);
+    if (f == s.file) {
+      if (s.docs.isEmpty) {
+        browse();
+      } else {
+        _show(s, s.docs[index.clamp(0, s.docs.length - 1)]);
+      }
     }
-    s.file = null;
-    s.error = '';
-    s.editor.clear();
-    _list(s);
+    _paint(s);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      f.dispose();
+    });
   }
 
-  Widget _editor() {
-    final s = w, f = s.file!;
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyS, control: true): () =>
-            _save(s),
-      },
-      child: Column(
-        children: [
-          _bar(
-            '${f.changed ? "• " : ""}${f.name}',
-            [
-              _btn(Icons.copy_outlined, '复制全文', () => _copy(s.editor.text)),
-              _btn(Icons.arrow_outward_rounded, '引用到对话', () {
-                final sel = s.editor.selection;
-                final text = sel.isValid && !sel.isCollapsed
-                    ? sel.textInside(s.editor.text)
-                    : s.editor.text;
-                _share(f.path, text);
-              }),
-              _btn(
-                Icons.save_outlined,
-                '保存  Ctrl+S',
-                !f.changed || s.files || s.readOnly ? null : () => _save(s),
-                active: f.changed,
-              ),
-            ],
-            tip: f.path,
-            leading: _btn(
-              Icons.arrow_back_rounded,
-              '文件列表',
-              s.files ? null : () => _back(s),
-            ),
+  Future<void> _reload(_Workspace s, CodeBuffer f) async {
+    if (f.changed &&
+        !await _confirm('重新读取磁盘版本？', '这会放弃当前标签未保存的更改。\n${f.path}', '重新读取'))
+      return;
+    if (mounted && s == w && f == s.file)
+      await _open(s, f.name, directory: f.dir, reload: true);
+  }
+
+  Future<void> _go(CodeBuffer f) async {
+    String input = '';
+    final v = await showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: Text('跳转到行  1–${f.editor.lineCount}'),
+        content: TextField(
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+          onChanged: (s) => input = s,
+          decoration: const InputDecoration(hintText: '行号'),
+          onSubmitted: (v) => Navigator.pop(d, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(d),
+            child: const Text('取消'),
           ),
-          if (s.files) _progress,
-          if (s.error.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.all(8),
-              child: Text(
-                s.error,
-                maxLines: 4,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  color: Theme.of(context).colorScheme.error,
-                ),
-              ),
-            ),
-          Expanded(
-            child: TextField(
-              controller: s.editor,
-              onChanged: (text) {
-                f.text = text;
-                setState(() {});
-              },
-              readOnly: s.readOnly || s.files,
-              style: mono,
-              textAlignVertical: TextAlignVertical.top,
-              maxLines: null,
-              minLines: null,
-              expands: true,
-              keyboardType: TextInputType.multiline,
-              autocorrect: false,
-              enableSuggestions: false,
-              smartQuotesType: SmartQuotesType.disabled,
-              smartDashesType: SmartDashesType.disabled,
-              decoration: const InputDecoration(
-                contentPadding: EdgeInsets.all(12),
-                border: InputBorder.none,
-              ),
-            ),
-          ),
-          Container(
-            color: tint,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            width: double.infinity,
-            child: Text(
-              'UTF-8${f.bom ? " BOM" : ""}   ·   ${f.crlf ? "CRLF" : "LF"}   ·   ${s.readOnly
-                  ? "超过 2 MiB，仅供查看"
-                  : f.changed
-                  ? "尚未保存"
-                  : "已同步"}',
-              style: TextStyle(color: subdued, fontSize: 11.5),
-            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(d, input),
+            child: const Text('跳转'),
           ),
         ],
       ),
     );
-  }
-
-  Future<void> _git(_Workspace s, {bool? staged}) async {
-    if (s.gitBusy || s != w) return;
-    s.gitBusy = true;
-    s.staged = staged ?? s.staged;
-    s.gitError = '';
-    s.git = '';
-    _paint(s);
-    const git =
-        'git --no-pager --no-optional-locks -c color.ui=false -c core.quotepath=false -c core.fsmonitor=false';
-    try {
-      final cmd =
-          '$git status -sb && printf "\\n" && $git diff ${s.staged ? "--cached" : ""} --no-ext-diff --no-textconv --stat --patch';
-      s.git = await widget.run(cmd);
-    } catch (e) {
-      s.gitError = e.toString();
+    if (!mounted || w.file != f || v == null) return;
+    final n = int.tryParse(v);
+    if (n == null || n < 1 || n > f.editor.lineCount) {
+      _notice('行号超出范围');
+      return;
     }
-    s.gitBusy = false;
-    _paint(s);
+    f.focus.requestFocus();
+    f.go(n);
   }
 
-  Widget _gitView() {
-    final s = w;
-    final raw = s.git, lines = raw.split('\n');
-    final branch = lines.first.startsWith('## ')
-        ? lines.first.substring(3)
-        : 'Git';
-    final noRepo = raw.contains('not a git repository');
-    final shown = lines.take(1800).toList();
-    return Column(
+  Future<void> _run(_Workspace s, CodeBuffer f) async {
+    final cmd = runCommandFor(f.path);
+    if (cmd == null || s.files) return;
+    final changed = f.changed;
+    if (!await _confirm(
+      changed ? '保存并在终端运行？' : '在终端运行？',
+      '${s.service.cwd}\n$cmd\n\n手动终端可联网，也可访问 Ubuntu 用户目录。请仅运行可信代码。',
+      changed ? '保存并运行' : '运行一次',
+    ))
+      return;
+    if (!mounted || w != s || s.file != f) return;
+    if (changed) await _save(s);
+    if (!mounted || w != s || s.file != f || f.changed || s.files) return;
+    try {
+      final now = await s.service({
+        'op': 'check',
+        'file': f.name,
+        'dir': f.dir,
+      });
+      if (!mounted || w != s || s.file != f || f.changed) return;
+      if (now['sig'] != f.sig) {
+        _notice('磁盘文件有更新，请重新读取后确认运行');
+        return;
+      }
+      await widget.onRun(s.service.cwd, cmd, f.name);
+    } catch (e) {
+      _notice(e.toString());
+    }
+  }
+
+  Widget _tabs(_Workspace s) => Container(
+    decoration: BoxDecoration(
+      border: Border(bottom: BorderSide(color: stroke)),
+    ),
+    height: 40,
+    child: Row(
       children: [
-        _bar(branch, [
-          _btn(
-            Icons.copy_outlined,
-            '复制 Git 输出',
-            raw.isEmpty ? null : () => _copy(raw),
-          ),
-          _btn(
-            Icons.arrow_outward_rounded,
-            '引用到对话',
-            raw.isEmpty ? null : () => _share('Git · ${widget.cwd}', raw),
-          ),
-          _btn(Icons.refresh_rounded, '刷新', s.gitBusy ? null : () => _git(s)),
-        ]),
-        if (s.gitBusy) _progress,
-        if (!noRepo)
-          Padding(
-            padding: const EdgeInsets.all(8),
+        _btn(
+          Icons.folder_open_outlined,
+          '文件列表',
+          s.files ? null : browse,
+          active: s.file == null,
+        ),
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
             child: Row(
               children: [
-                for (final staged in [false, true])
-                  Padding(
-                    padding: const EdgeInsets.only(right: 4),
-                    child: TextButton(
-                      style: TextButton.styleFrom(
-                        backgroundColor: staged == s.staged
-                            ? tint
-                            : Colors.transparent,
-                        foregroundColor: staged == s.staged ? accent : subdued,
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      onPressed: s.gitBusy
-                          ? null
-                          : () => _git(s, staged: staged),
-                      child: Text(staged ? '已暂存' : '未暂存'),
-                    ),
+                for (final f in s.docs)
+                  _DocTab(
+                    key: ObjectKey(f),
+                    file: f,
+                    selected: s.file == f,
+                    select: () => s.files ? null : _show(s, f),
+                    close: () => _close(s, f),
                   ),
               ],
             ),
           ),
-        Expanded(
-          child: s.gitError.isNotEmpty
-              ? _empty(Icons.error_outline, s.gitError, retry: () => _git(s))
-              : noRepo
-              ? _empty(
-                  Icons.account_tree_outlined,
-                  '当前目录还没有 Git 仓库\n可在终端运行 git init',
-                )
-              : raw.isEmpty
-              ? const SizedBox.shrink()
-              : SelectionArea(
-                  child: ListView.builder(
-                    key: ValueKey('${widget.cwd}:${s.staged}'),
-                    padding: const EdgeInsets.only(bottom: 18),
-                    itemCount:
-                        shown.length + (lines.length > shown.length ? 1 : 0),
-                    itemBuilder: (context, i) {
-                      if (i == shown.length)
-                        return const Padding(
-                          padding: EdgeInsets.all(12),
-                          child: Text('仅展示前 1800 行'),
-                        );
-                      final line = shown[i];
-                      final add = line.startsWith('+'),
-                          remove = line.startsWith('-');
-                      final Color? color = add
-                          ? (dark
-                                ? const Color(0xff9be7b0)
-                                : const Color(0xff176738))
-                          : remove
-                          ? (dark
-                                ? const Color(0xffffb2ac)
-                                : const Color(0xffac3535))
-                          : line.startsWith('@@')
-                          ? accent
-                          : null;
-                      return Container(
-                        color: color?.withValues(alpha: .09),
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        child: Text(
-                          line,
-                          style: mono.copyWith(
-                            color: color,
-                            fontWeight: line.startsWith('diff --')
-                                ? FontWeight.w600
-                                : null,
-                          ),
-                        ),
-                      );
-                    },
+        ),
+        _btn(Icons.search, '项目搜索  Ctrl+Shift+F', s.files ? null : search),
+      ],
+    ),
+  );
+
+  Widget _editor() {
+    final s = w, f = s.file!;
+    final e = f.editor;
+    final cmd = runCommandFor(f.path);
+    return Column(
+      children: [
+        Container(
+          height: 42,
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: stroke)),
+          ),
+          child: Row(
+            children: [
+              const SizedBox(width: 8),
+              Expanded(
+                child: Tooltip(
+                  message: f.path,
+                  child: Text(
+                    f.path,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12),
                   ),
                 ),
+              ),
+              if (cmd != null)
+                _btn(
+                  Icons.play_arrow_rounded,
+                  '运行文件',
+                  s.files ? null : () => _run(s, f),
+                ),
+              _btn(Icons.undo_rounded, '撤销', s.files ? null : e.undo),
+              _btn(Icons.redo_rounded, '重做', s.files ? null : e.redo),
+              _btn(Icons.manage_search, '查找  Ctrl+F', f.find.findMode),
+              ValueListenableBuilder<bool>(
+                valueListenable: f.dirty,
+                builder: (_, changed, __) => _btn(
+                  Icons.save_outlined,
+                  '保存  Ctrl+S',
+                  s.files || !changed ? null : () => _save(s),
+                  active: changed,
+                ),
+              ),
+              PopupMenuButton<String>(
+                tooltip: '编辑器操作',
+                icon: const Icon(Icons.more_horiz, size: 19),
+                constraints: const BoxConstraints(minWidth: 175),
+                padding: EdgeInsets.zero,
+                onSelected: (key) {
+                  if (!mounted || f != w.file) return;
+                  switch (key) {
+                    case 'wrap':
+                      setState(() => f.wrap = !f.wrap);
+                    case 'find':
+                      f.find.replaceMode();
+                    case 'line':
+                      _go(f);
+                    case 'reload':
+                      _reload(s, f);
+                    case 'copy':
+                      _copy(e.text);
+                    case 'quote':
+                      _share(
+                        f.path,
+                        e.selectedText.isEmpty ? e.text : e.selectedText,
+                      );
+                    case 'paste':
+                      e.paste();
+                    case 'all':
+                      e.selectAll();
+                    case 'indent':
+                      e.applyIndent();
+                    case 'outdent':
+                      e.applyOutdent();
+                    case 'close':
+                      _close(s, f);
+                  }
+                },
+                itemBuilder: (_) => [
+                  for (final a in {
+                    'quote': '引用到对话',
+                    'find': '查找并替换   Ctrl+H',
+                    'line': '跳转到行   Ctrl+G',
+                    'wrap': f.wrap ? '关闭自动换行' : '自动换行',
+                    'indent': '增加缩进',
+                    'outdent': '减少缩进',
+                    'copy': '复制全文',
+                    'all': '全选',
+                    'paste': '粘贴',
+                    'reload': '从磁盘重新读取',
+                    'close': '关闭文件',
+                  }.entries)
+                    PopupMenuItem(
+                      value: a.key,
+                      height: 39,
+                      child: Text(
+                        a.value,
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (s.files) _progress,
+        if (s.error.isNotEmpty)
+          Material(
+            color: Theme.of(context).colorScheme.errorContainer,
+            child: Row(
+              children: [
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    s.error,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+                _btn(Icons.close, '关闭提示', () => setState(() => s.error = '')),
+              ],
+            ),
+          ),
+        Expanded(
+          child: SourceEditor(
+            key: ObjectKey(f),
+            buffer: f,
+            saving: s.files,
+            onSave: () => _save(s),
+            onGo: () => _go(f),
+            onSearch: search,
+          ),
         ),
       ],
+    );
+  }
+
+  Widget _gitView() => GitPane(
+    key: ValueKey(widget.cwd),
+    service: w.service,
+    onOpen: openPath,
+    onQuote: widget.onQuote,
+    dirty: w.docs.where((f) => f.dirty.value).length,
+  );
+}
+
+class _DocTab extends StatefulWidget {
+  const _DocTab({
+    super.key,
+    required this.file,
+    required this.selected,
+    required this.select,
+    required this.close,
+  });
+  final CodeBuffer file;
+  final bool selected;
+  final VoidCallback select, close;
+  @override
+  State<_DocTab> createState() => _DocTabState();
+}
+
+class _DocTabState extends State<_DocTab> {
+  @override
+  void initState() {
+    super.initState();
+    _reveal();
+  }
+
+  @override
+  void didUpdateWidget(_DocTab old) {
+    super.didUpdateWidget(old);
+    if (widget.selected && !old.selected) _reveal();
+  }
+
+  void _reveal() {
+    if (widget.selected)
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.selected)
+          Scrollable.ensureVisible(context, alignment: .5);
+      });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final f = widget.file, cs = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: f.path,
+      child: InkWell(
+        onTap: widget.select,
+        child: Container(
+          padding: const EdgeInsets.only(left: 8),
+          height: 39,
+          constraints: const BoxConstraints(maxWidth: 190),
+          decoration: BoxDecoration(
+            color: widget.selected ? cs.primary.withValues(alpha: .08) : null,
+            border: Border(
+              bottom: BorderSide(
+                color: widget.selected ? cs.primary : Colors.transparent,
+                width: 2,
+              ),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ValueListenableBuilder<bool>(
+                valueListenable: f.dirty,
+                builder: (_, v, __) => Icon(
+                  v ? Icons.circle : Icons.code,
+                  size: v ? 9 : 15,
+                  color: v || widget.selected
+                      ? cs.primary
+                      : cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  f.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: widget.selected ? FontWeight.w600 : null,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: '关闭 ${f.name}',
+                padding: EdgeInsets.zero,
+                style: IconButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                constraints: const BoxConstraints.tightFor(
+                  width: 32,
+                  height: 32,
+                ),
+                onPressed: widget.close,
+                icon: const Icon(Icons.close, size: 14),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

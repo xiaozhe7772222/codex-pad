@@ -100,10 +100,10 @@ unshare -m --propagation private -- true
 1. `engine.sh` 提取引擎的 JVM 类与 ARM64 共享库。项目手动集成 Flutter embedding。
 2. `flutter-build.sh` 用临时 bind mount 注入 QEMU 包装器，执行 Flutter release AOT 编译，生成 `buildcache/assembled/app.so` 和 Flutter assets。私有命名空间退出后，原始引擎路径可再次使用。
 3. `assemble.sh` 合入启动脚本、Flutter 资源、共享库与离线 Ubuntu，运行 Gradle。构建跳过了 `lintVitalRelease`，发布前需另做 lint、真机回归和权限检查。
-4. `sign.sh` 将 AGP 链接的二进制资源包和中间 APK 去重重组，再进行 16 KiB 对齐、签名、签名检查、包名检查和 SHA-256 输出。这里曾出现 Gradle 成功但中间 APK 缺失清单与资源的问题。**仅使用 `out/Codex-Pad-0.1.0-arm64.apk`**，不能分发 `android/app/build/outputs` 下采用 debug 配置的中间包。更换 AGP 时需核实 `linked_resources_binary_format` 路径和资源完整性。
+4. `sign.sh` 将 AGP 链接的二进制资源包和中间 APK 去重重组，再进行 16 KiB 对齐、签名、签名检查、包名检查和 SHA-256 输出。这里曾出现 Gradle 成功但中间 APK 缺失清单与资源的问题。**仅使用 `out/Codex-Pad-0.2.0-arm64.apk`**，不能分发 `android/app/build/outputs` 下采用 debug 配置的中间包。更换 AGP 时需核实 `linked_resources_binary_format` 路径和资源完整性。
 
 ```bash
-apk=out/Codex-Pad-0.1.0-arm64.apk
+apk=out/Codex-Pad-0.2.0-arm64.apk
 bt="$ANDROID_HOME/build-tools/36.0.0"
 java -jar "$bt/lib/apksigner.jar" verify --verbose --print-certs "$apk"
 "$bt/zipalign" -c -P 16 4 "$apk"
@@ -113,7 +113,7 @@ import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as apk:
     for item in ['AndroidManifest.xml', 'resources.arsc', 'classes.dex',
                  'assets/base.tgz', 'assets/base.sha', 'assets/install-linux.sh',
-                 'assets/run-linux.sh', 'assets/flutter_assets/AssetManifest.bin',
+                 'assets/run-linux.sh', 'assets/terminal.py', 'assets/provider.py', 'assets/workspace.py', 'assets/flutter_assets/AssetManifest.bin',
                  'lib/arm64-v8a/libapp.so', 'lib/arm64-v8a/libflutter.so']:
         assert apk.getinfo(item).file_size > 0, item
 PY

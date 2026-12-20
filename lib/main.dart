@@ -79,6 +79,7 @@ class _ShellState extends State<Shell> {
       feed = ScrollController();
   late final CodexClient cx;
   final shellTabs = ShellTabs();
+  final bench = GlobalKey<WorkbenchState>();
   ModelProfile profile = const ModelProfile();
   String officialModel = '';
   bool switching = false;
@@ -1301,7 +1302,10 @@ class _ShellState extends State<Shell> {
     padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 7),
     child: Row(
       children: [
-        if(profile.enabled && t==profile.model) Flexible(child:label(t,color:muted)) else label(t,color:muted),
+        if (profile.enabled && t == profile.model)
+          Flexible(child: label(t, color: muted))
+        else
+          label(t, color: muted),
         Icon(Icons.keyboard_arrow_down, color: muted, size: 16),
       ],
     ),
@@ -1540,9 +1544,15 @@ class _ShellState extends State<Shell> {
                 key: const ValueKey('workbench'),
                 offstage: !cx.ready || !isWork || panel == 'terminal',
                 child: Workbench(
+                  key: bench,
                   mode: (cx.ready && isWork) ? panel : 'hidden',
                   cwd: cx.cwd,
-                  run: run,
+                  onPanel: setPanel,
+                  onRun: (where, cmd, title) async {
+                    if (!cx.ready || cx.cwd != where) return;
+                    await shellTabs.create(where, command: cmd, title: title);
+                    if (mounted && cx.cwd == where) setPanel('terminal');
+                  },
                   onQuote: quote,
                 ),
               ),
@@ -1650,6 +1660,13 @@ class _ShellState extends State<Shell> {
           const SingleActivator(LogicalKeyboardKey.keyN, control: true):
               newChat,
           const SingleActivator(LogicalKeyboardKey.keyK, control: true): search,
+          const SingleActivator(
+            LogicalKeyboardKey.keyF,
+            control: true,
+            shift: true,
+          ): () {
+            if (cx.ready) bench.currentState?.search();
+          },
           const SingleActivator(
             LogicalKeyboardKey.keyE,
             control: true,

@@ -24,11 +24,12 @@ LIMIT=2*1024*1024
 def search(q):
     term=q.get('term','')
     check(0<len(term)<=500 and '\n' not in term,'关键词不能为空或过长')
-    opts=['rg','--no-config','--json','--line-number','--max-filesize','2M','--glob','!.git/**','--color','never']
+    opts=['rg','--no-config','--json','--line-number','--max-filesize','2M','--color','never']
     if q.get('hidden'):opts.append('--hidden')
     if not q.get('regex'):opts.append('--fixed-strings')
     if not q.get('case'):opts.append('--ignore-case')
     if q.get('glob'):opts.extend(['--glob',q['glob']])
+    opts.extend(['--glob','!**/.git/**'])
     matches=[]
     more=False
     with subprocess.Popen(['timeout','10',*opts,'--',term,'.'],stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as proc:
@@ -61,24 +62,38 @@ def search(q):
 
 def git(*args, allow=(0,), extra=(), cap=1200000):
     base=['git','--literal-pathspecs','--no-optional-locks','--no-pager','-c','color.ui=false',
-          '-c','core.quotepath=false','-c','core.fsmonitor=false']
+          '-c','core.quotepath=false','-c','core.fsmonitor=false','-c','core.hooksPath=/dev/null','-c','log.showSignature=false']
     env=dict(os.environ,GIT_TERMINAL_PROMPT='0',LC_ALL='C.UTF-8')
     out=subprocess.run(base+list(extra)+list(args),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,timeout=20,env=env)
     if out.returncode not in allow:
         raise ValueError((out.stderr or out.stdout or b'Git command failed')[:1000].decode('utf8','replace').strip())
-    return out.stdout[:cap].decode('utf8','replace')
+    if cap is None:return out.stdout
+    data=out.stdout[:cap].decode('utf8','replace')
+    if cap==450000 and len(out.stdout)>cap:data+='\n… [预览已截断，请在终端检查完整差异]'
+    return data
 
 def git_path(path):
     check(isinstance(path,str) and path and not path.startswith('/') and all(valid(x) for x in path.split('/')),'文件路径无效')
     check(not path.startswith('.git/') and path!='.git','不能操作 Git 内部文件')
     return path
 
+def staged_revision():
+    head=git('rev-parse','--verify','HEAD',allow=(0,128),cap=None)
+    index=git('ls-files','--stage','-z',cap=None)
+    return hashlib.sha256(head+b'\0'+index).hexdigest()
+
 def git_action(q):
     op=q['op']
-    top=git('rev-parse','--show-toplevel').rstrip('\n')
+    if op=='init':
+        check(not os.path.lexists('.git') and not git('rev-parse','--git-dir',allow=(0,128)).strip(),'目录已有 Git 仓库，请刷新')
+        return reply(summary=git('init','-b','main','-q'))
+    top=git('rev-parse','--show-toplevel',allow=(0,128)).removesuffix('\n')
+    if not top and op=='status' and not os.path.lexists('.git'):
+        return reply(missing=True)
     check(top==os.getcwd(),'请从仓库根目录打开 Git 面板')
     if op=='status':
+        revision=staged_revision()
         raw=git('status','--porcelain=v1','-z','--untracked-files=all','--no-renames')
         records=[(row[:2],row[3:]) for row in raw.split('\0')[:-1] if len(row)>3]
         branch=git('symbolic-ref','--short','-q','HEAD',allow=(0,1)).strip()
@@ -89,7 +104,8 @@ def git_action(q):
         if head:
             log=git('log','-20','--format=%h%x00%an%x00%as%x00%s','--no-show-signature')
             history=[row.split('\0',3) for row in log.splitlines() if row.count('\0')==3]
-        return reply(entries=records[:600],more=len(records)>600 or not raw.endswith('\0') and bool(raw),
+        check(revision==staged_revision(),'暂存区正在变化，请刷新')
+        return reply(revision=revision,entries=records[:600],more=len(records)>600 or not raw.endswith('\0') and bool(raw),
                      branch=branch or head,head=head,user=user,email=email,history=history)
     if op=='diff':
         rev=q.get('revision','')
@@ -119,14 +135,16 @@ def git_action(q):
         name=q.get('user','').strip()
         email=q.get('email','').strip()
         check(name and '@' in email and all(c not in name+email for c in '<>\n\r\0'),'请输入当前提交的姓名和邮箱')
-        result=git('commit','-m',message,extra=('-c','user.name='+name,'-c','user.email='+email))
+        check(q.get('revision')==staged_revision(),'暂存区或 HEAD 已变化，请重新核对后提交')
+        check(not any(os.path.exists(git('rev-parse','--git-path',x).strip()) for x in ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-apply','rebase-merge')),'仓库存在待完成的 Git 操作，请在终端中处理')
+        result=git('commit','--no-gpg-sign','-m',message,extra=('-c','user.name='+name,'-c','user.email='+email))
         return reply(summary=result[:600])
     raise ValueError('不支持的 Git 操作')
 
 
 def run(q):
     if q['op']=='search':return search(q)
-    if q['op'] in ('status','stage','unstage','commit','diff'):return git_action(q)
+    if q['op'] in ('init','status','stage','unstage','commit','diff'):return git_action(q)
     dflags=os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW
     df=os.open(".",dflags)
     for part in q["dir"]:
@@ -154,7 +172,7 @@ def run(q):
     if op=="mkdir":
         os.mkdir(name,mode=0o755,dir_fd=df)
         return reply(ok=True)
-    check(op in ("create","read","write"),"不支持的操作")
+    check(op in ("create","read","write","check"),"不支持的操作")
     flags=os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK
     if op=="create":
         fd=os.open(name,os.O_EXCL|os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o644,dir_fd=df)
@@ -194,6 +212,7 @@ def run(q):
         fd=os.open(name,flags,dir_fd=df)
     data,sig=read_document(fd)
     if op=="write": check(data==body,"保存后文件再次变化，请重新核对")
+    if op=="check":return reply(sig=sig)
     reply(body=base64.b64encode(data).decode(),sig=sig)
 try:
     run(json.load(sys.stdin))
