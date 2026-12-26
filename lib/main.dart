@@ -396,6 +396,13 @@ class _ShellState extends State<Shell> {
     final args = {'cwd': cwd, 'action': action};
     setState(() => _previewBusy = true);
     try {
+      if (action == 'check') {
+        if (_previewCwd != cwd || _previewURL == null)
+          throw StateError('请先打开当前项目的本地预览。');
+        final checked = await checkProjectPreview();
+        if (!current()) throw StateError('当前项目或任务已切换。');
+        return formatPreviewCheck(checked);
+      }
       final result = await host.invokeMapMethod('preview', args);
       if (action == 'status')
         return result?['running'] == true ? '当前项目的本地预览正在运行。' : '当前项目没有运行中的预览。';
@@ -415,7 +422,13 @@ class _ShellState extends State<Shell> {
         _previewURL = url;
         _previewCwd = cwd;
         setPanel('browser');
-        await openProjectPreview(url, () => current() && panel == 'browser');
+        final loaded = await openProjectPreview(
+          url,
+          () => current() && panel == 'browser',
+        );
+        final scriptError = (loaded['scriptError'] ?? '').toString().trim();
+        if (scriptError.isNotEmpty)
+          return '已在内置浏览器中打开 public/index.html，页面已加载，但检测到脚本错误：$scriptError';
         return '已在内置浏览器中打开 public/index.html，页面已加载。只开放本地预览，未授权读取网页或操作其他标签页。';
       } catch (_) {
         try {
@@ -873,7 +886,7 @@ class _ShellState extends State<Shell> {
                     style: TextStyle(fontWeight: FontWeight.w600, fontSize: 20),
                   ),
                 ),
-                label('0.2.1', color: muted),
+                label('0.2.2', color: muted),
                 ico(Icons.close, '关闭', () => Navigator.pop(ctx)),
               ],
             ),
@@ -1100,7 +1113,7 @@ class _ShellState extends State<Shell> {
                         showLicensePage(
                           context: context,
                           applicationName: 'Codex Pad',
-                          applicationVersion: '0.2.1',
+                          applicationVersion: '0.2.2',
                         );
                       },
                       child: const Text('开源许可'),
@@ -1614,6 +1627,13 @@ class _ShellState extends State<Shell> {
                       Icons.stop_circle_outlined,
                       '停止项目预览',
                       () => _manualPreview('stop'),
+                      size: 19,
+                    ),
+                  if (_previewCwd == cx.cwd && _previewURL != null)
+                    ico(
+                      Icons.fact_check_outlined,
+                      '验收当前预览交互',
+                      () => _manualPreview('check'),
                       size: 19,
                     ),
                 ],

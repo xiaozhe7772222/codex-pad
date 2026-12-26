@@ -33,7 +33,10 @@ Future<String> browserTool(String action, Map<String, dynamic> args) async {
 
 /// Trusted preview route. The native host checks the live process URL and
 /// confines the tab to its random local prefix. This grants no browser tools.
-Future<void> openProjectPreview(String url, bool Function() active) async {
+Future<Map<String, dynamic>> openProjectPreview(
+  String url,
+  bool Function() active,
+) async {
   if (!RegExp(r'^http://127\.0\.0\.1:[0-9]{1,5}/[a-f0-9]{32}/index\.html$')
       .hasMatch(url)) {
     throw StateError('预览地址无效');
@@ -60,9 +63,65 @@ Future<void> openProjectPreview(String url, bool Function() active) async {
       throw StateError('预览标签已切换。');
     if ((state?['error'] ?? '').toString().isNotEmpty)
       throw StateError('本地预览加载失败，请检查 public/index.html');
-    if (state?['progress'] == 100 && state?['finished'] == true) return;
+    if (state != null &&
+        state['progress'] == 100 &&
+        state['finished'] == true) {
+      return state.map((key, value) => MapEntry(key.toString(), value));
+    }
   }
   throw StateError('未能确认页面加载完成。');
+}
+
+/// Runs a page-owned acceptance hook in the current preview tab. The hook is
+/// optional; when present it must be a function returning a JSON-like result
+/// (or a Promise for one). This does not grant general browser tools.
+Future<Map<String, dynamic>> checkProjectPreview() async {
+  final value = await _channel.invokeMethod<String>('previewCheck');
+  if (value == null || value.isEmpty) throw StateError('没有收到预览验收结果。');
+  final decoded = jsonDecode(value);
+  if (decoded is! Map) throw StateError('预览验收结果无效。');
+  return decoded.map((key, value) => MapEntry(key.toString(), value));
+}
+
+String formatPreviewCheck(Map<String, dynamic> result) {
+  final scriptError = (result['scriptError'] ?? '').toString().trim();
+  final suffix = scriptError.isEmpty ? '' : '；检测到脚本错误：$scriptError';
+  if (result['supported'] != true) {
+    return '页面已加载，但未提供 window.__codexPadPreviewTest 验收脚本，只能确认加载完成$suffix。';
+  }
+  final error = (result['error'] ?? '').toString().trim();
+  if (error.isNotEmpty) {
+    return '页面已加载，但预览验收执行失败：$error$suffix。';
+  }
+  final value = result['result'];
+  if (value is! Map) {
+    return '页面已加载，预览验收返回无效结果$suffix。';
+  }
+  final passed = value['passed'] == true;
+  final cases = value['cases'];
+  var total = 0, ok = 0;
+  final failed = <String>[];
+  if (cases is List) {
+    for (final item in cases) {
+      if (item is! Map) continue;
+      total++;
+      if (item['ok'] == true) {
+        ok++;
+        continue;
+      }
+      final name = (item['name'] ?? '').toString().trim();
+      final detail = (item['detail'] ?? '').toString().trim();
+      failed.add(
+        name.isEmpty
+            ? (detail.isEmpty ? '未命名用例' : detail)
+            : (detail.isEmpty ? name : '$name（$detail）'),
+      );
+    }
+  }
+  final summary = total == 0 ? '' : '（$ok/$total）';
+  if (passed) return '页面已加载，交互验收通过$summary$suffix。';
+  final reason = failed.isEmpty ? '' : '；失败：${failed.take(4).join('；')}';
+  return '页面已加载，交互验收未通过$summary$reason$suffix。';
 }
 
 Future<void> dismissProjectPreview(String url) async {

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>预览错误页</title>
+</head>
+<body>
+<h1>预览错误页</h1>
+<p>页面加载时主动抛出异常，用于核对预览工具的脚本错误回执。</p>
+<script>
+  throw new Error('preview-load-probe');
+</script>
+</body>
+</html>

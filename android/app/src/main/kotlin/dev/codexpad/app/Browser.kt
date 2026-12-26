@@ -10,6 +10,8 @@ import android.os.*
 import android.view.*
 import android.webkit.*
 import android.widget.FrameLayout
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.*
 import io.flutter.plugin.platform.PlatformView
@@ -24,6 +26,7 @@ class Browser(private val activity: Activity, engine: FlutterEngine, private val
         var address = ""
         var title = ""
         var error = ""
+        var scriptError = ""
         var finished = false
         var progress = 100
         var allowed = false
@@ -165,6 +168,12 @@ class Browser(private val activity: Activity, engine: FlutterEngine, private val
             loadWithOverviewMode = true
             if (Build.VERSION.SDK_INT >= 26) safeBrowsingEnabled = true
         }
+        if (preview != null) {
+            val origin = Uri.parse(preview).let { "${it.scheme}://${it.host}:${it.port}" }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(web, previewErrorScript, setOf(origin))
+            }
+        }
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
         web.setOnTouchListener { _, e ->
             if (e.actionMasked == MotionEvent.ACTION_DOWN) revoke()
@@ -179,6 +188,21 @@ class Browser(private val activity: Activity, engine: FlutterEngine, private val
             override fun onProgressChanged(view: WebView, newProgress: Int) {
                 tab.progress = newProgress
                 if (selected == tab.id) publish()
+            }
+            override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                if (tab.preview != null && message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    val text = message.message().trim().take(320)
+                    if (text.isNotEmpty()) {
+                        val normalized = text.removePrefix("预览脚本异常：").trim()
+                        val exists = tab.scriptError.lineSequence()
+                            .any { it.removePrefix("预览脚本异常：").trim() == normalized }
+                        if (!exists) {
+                            tab.scriptError = (if (tab.scriptError.isEmpty()) text else tab.scriptError + "\n" + text).take(900)
+                            publish()
+                        }
+                    }
+                }
+                return true
             }
         }
         web.webViewClient = object : WebViewClient() {
@@ -209,6 +233,7 @@ class Browser(private val activity: Activity, engine: FlutterEngine, private val
                 tab.finished=false
                 tab.address = url.orEmpty()
                 tab.error = ""
+                tab.scriptError = ""
                 publish()
             }
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -250,7 +275,8 @@ class Browser(private val activity: Activity, engine: FlutterEngine, private val
             "tabs" to pages.map { mapOf("id" to it.id, "title" to it.title, "url" to it.address) },
             "id" to selected, "url" to t.address, "error" to t.error, "progress" to t.progress,
             "canBack" to t.web.canGoBack(), "canForward" to t.web.canGoForward(),
-            "finished" to t.finished, "preview" to (t.preview!=null), "allowed" to t.allowed, "pending" to evaluating
+            "finished" to t.finished, "preview" to (t.preview!=null), "allowed" to t.allowed, "pending" to evaluating,
+            "scriptError" to t.scriptError
         )
     }
 
@@ -273,6 +299,12 @@ class Browser(private val activity: Activity, engine: FlutterEngine, private val
         }
         if (pages.isEmpty()) createPage()
         val tab = current
+        if (call.method == "previewCheck") {
+            require(tab.preview != null && previewUrl() != null && tab.preview == previewUrl()) { "当前标签页不是项目预览" }
+            require(visible() && tab.finished && tab.progress == 100 && tab.error.isEmpty()) { "请先打开并等待当前项目预览加载完成" }
+            checkPreview(tab, result)
+            return
+        }
         if (agent) {
             require(action in setOf("open", "snapshot", "click", "type", "scroll", "tabs", "select", "back")) { "不支持该操作" }
             require(visible() && tab.allowed) { "请打开浏览器并由用户点击「允许 Agent」" }
@@ -365,6 +397,80 @@ class Browser(private val activity: Activity, engine: FlutterEngine, private val
         if (agent) result.success(current.summary().put("status", "requested").toString()) else result.success(state())
     }
 
+    /**
+     * Runs the page-owned preview acceptance hook. The page may return a plain
+     * object or a Promise; only the preview tab and its current local URL are
+     * eligible. The result is deliberately bounded and never grants DOM tools.
+     */
+    private fun checkPreview(t: Tab, result: MethodChannel.Result) {
+        require(!evaluating) { "页面有未完成的操作，等待结果后重新观察" }
+        val epoch = generation
+        val started = SystemClock.uptimeMillis()
+        var finished = false
+        evaluating = true
+        publish()
+        fun finish(raw: String?) {
+            if (finished) return
+            finished = true
+            evaluating = false
+            publish()
+            if (disposed) return
+            if (epoch != generation || raw == null || raw == "null" || raw.length > 24000) {
+                result.error("UNCERTAIN", "预览验收未完成或页面已变化，请重新打开预览后再试", null)
+                return
+            }
+            val value = runCatching { JSONObject(raw) }.getOrNull()
+            if (value == null) {
+                result.error("PREVIEW_CHECK", "预览验收返回了无效结果", null)
+                return
+            }
+            value.put("scriptError", t.scriptError.take(900))
+            result.success(value.toString())
+        }
+        fun poll() {
+            if (finished) return
+            if (epoch != generation || t.preview == null || t.preview != previewUrl() ||
+                !t.finished || t.error.isNotEmpty() || !visible()) {
+                finish(null)
+                return
+            }
+            if (SystemClock.uptimeMillis() - started > 8000) {
+                finish(JSONObject().put("supported", true).put("error", "验收脚本超时").toString())
+                return
+            }
+            runCatching {
+                t.web.evaluateJavascript(
+                    "(function(){var v=window.__codexPadPreviewResult;return v===null?null:v})()"
+                ) { raw ->
+                    if (finished) return@evaluateJavascript
+                    if (raw.isNullOrEmpty() || raw == "null") {
+                        ui.postDelayed({ poll() }, 120)
+                    } else finish(raw)
+                }
+            }.onFailure { finish(null) }
+        }
+        val script = """
+        (function(){
+          window.__codexPadPreviewResult=null;
+          function done(value){window.__codexPadPreviewResult=value===undefined?null:value}
+          try{
+            var test=window.__codexPadPreviewTest;
+            if(typeof test!=='function'){done({supported:false});return}
+            var value=test();
+            if(value&&typeof value.then==='function'){
+              value.then(function(v){done({supported:true,result:v===undefined?null:v})},
+                function(e){done({supported:true,error:String(e&&e.message||e)})});
+            }else done({supported:true,result:value===undefined?null:value});
+          }catch(e){done({supported:true,error:String(e&&e.message||e)})}
+        })()
+        """.trimIndent()
+        ui.postDelayed({
+            if (finished) return@postDelayed
+            runCatching { t.web.evaluateJavascript(script) { ui.postDelayed({ poll() }, 80) } }
+                .onFailure { finish(null) }
+        }, 60)
+    }
+
     private fun evaluate(t: Tab, script: String, quote: Boolean, result: MethodChannel.Result) {
         require(!evaluating) { "等待当前操作结束" }
         val epoch = generation
@@ -398,6 +504,19 @@ class Browser(private val activity: Activity, engine: FlutterEngine, private val
     }
 
     companion object {
+        private val previewErrorScript = """
+        (function(){
+          function report(value){
+            try{console.error('预览脚本异常：'+String(value).slice(0,300))}catch(_){}
+          }
+          window.addEventListener('error',function(event){
+            report(event&&(event.message||(event.error&&event.error.message)||'unknown error'));
+          });
+          window.addEventListener('unhandledrejection',function(event){
+            report(event&&event.reason&&event.reason.message?event.reason.message:(event&&event.reason||'unhandled rejection'));
+          });
+        })();
+        """.trimIndent()
         private val observe = """
         function(key){
           const nodes = new Map(), items = [];

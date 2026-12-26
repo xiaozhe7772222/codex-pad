@@ -200,13 +200,19 @@ void main() {
       'callId': 'preview-4',
       'arguments': {'action': 'click'},
     }, id: 'click');
+    p.emit('item/tool/call', {
+      ...req,
+      'callId': 'preview-5',
+      'arguments': {'action': 'check'},
+    }, id: 'check');
     await Future<void>.delayed(Duration.zero);
-    expect(actions, ['open']);
+    expect(actions, ['open', 'check']);
     expect(p.result('ok')['success'], true);
     expect(p.result('retry'), p.result('ok'));
     for (final id in ['stale', 'url', 'click']) {
       expect(p.result(id)['success'], false);
     }
+    expect(p.result('check')['success'], true);
   });
   const bash = {
     'callId': 'sh1',

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>预览验收页</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0d1220; color: #eef0f7; }
+  main { width: min(90vw, 420px); padding: 22px; border: 1px solid #ffffff20; border-radius: 16px; background: #ffffff08; }
+  h1 { margin: 0 0 8px; font-size: 20px; }
+  p { color: #969caf; font-size: 13px; line-height: 1.6; }
+  button { margin: 6px 8px 6px 0; padding: 9px 14px; border: 1px solid #ffffff28; border-radius: 10px; background: #ffffff10; color: #eef0f7; font: inherit; }
+  #state { margin-top: 12px; padding: 10px; border-radius: 9px; background: #00000030; font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="ready">ready</h1>
+  <p>这是预览验收夹具。打开时只显示普通页面；执行预览验收后，页面自身会检查两个按钮并主动抛出一个脚本异常。</p>
+  <button id="silent" type="button">无响应按钮</button>
+  <button id="working" type="button">正确响应按钮</button>
+  <div id="state">idle</div>
+</main>
+<script>
+  const state = document.querySelector('#state');
+  let scriptError = '';
+  document.querySelector('#silent').addEventListener('click', () => {});
+  document.querySelector('#working').addEventListener('click', () => {
+    state.textContent = 'clicked';
+  });
+  window.__codexPadPreviewTest = async function () {
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const cases = [];
+    cases.push({ name: '页面加载', ok: document.readyState === 'complete' });
+    state.textContent = 'idle';
+    document.querySelector('#silent').click();
+    cases.push({ name: '按钮无响应', ok: state.textContent === 'idle' });
+    document.querySelector('#working').click();
+    cases.push({ name: '按钮正确响应', ok: state.textContent === 'clicked' });
+    try {
+      throw new Error('preview-script-probe');
+    } catch (error) {
+      scriptError = String(error.message || error);
+      console.error('预览脚本异常探针：' + scriptError);
+    }
+    cases.push({ name: '脚本异常可报告', ok: scriptError === 'preview-script-probe' });
+    return { passed: cases.every(item => item.ok), cases };
+  };
+</script>
+</body>
+</html>

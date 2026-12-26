@@ -1,4 +1,4 @@
-# Codex Pad 0.2.1 · 开发交接版
+# Codex Pad 0.2.2 · 开发交接版
 
 面向已开启 KernelSU 的 ARM64 一加平板的本地开发预览版。软件包名为 dev.codexpad.app。这是独立开发的客户端，与 OpenAI 的官方 Android 应用分开。应用、命令、项目、浏览器和 Codex CLI 都在平板上运行。在线模型推理需要可用网络和自己的账户。
 
@@ -15,11 +15,12 @@
 print("Hello from Codex Pad!", 6 * 7)
 ```
 
-## 0.2.1 的工具调用与预览
+## 0.2.2 的工具调用与预览
 
 - Codex CLI 0.179 对部分模型名会选择带命名空间的工具协议。自定义 Chat 模式在本地启动、恢复会话和发起任务时使用 codexpad-chat 别名，让适配器收到普通函数定义。请求上游时仍使用用户配置的模型 ID。官方和自定义 Responses 路径不使用这个别名。
-- 预览工具仅有 open、status、stop 三种操作。scripts/preview.py 只监听本机回环地址，通过随机端口与随机路径提供当前项目 public/ 里的首页和受支持的资源。单文件最大 8 MiB，拒绝隐藏文件及链接。切勿将秘密放进 public/。预览不支持远端资源或后端 API。
-- PreviewHost.kt 管理进程，Browser.kt 限制请求，lib/browser.dart 等待内置浏览器页面加载。打开预览不授予模型读取、点击网页或操作 Android 的权限。加载回执不检验网页业务逻辑。用浏览器中的停止按钮结束预览。服务随宿主退出而结束。
+- 预览工具仅有 open、status、check、stop 四种操作。scripts/preview.py 只监听本机回环地址，通过随机端口与随机路径提供当前项目 public/ 里的首页和受支持的资源。单文件最大 8 MiB，拒绝隐藏文件及链接。切勿将秘密放进 public/。预览不支持远端资源或后端 API。
+- 预览验收：页面可选定义 `window.__codexPadPreviewTest`，返回 `{passed, cases: [{name, ok, detail}]}`，也可以返回 Promise。Agent 对当前预览调用 `codexpad_preview` 的 `check` 动作时，应用只在当前项目预览标签页执行该脚本，分别报告页面加载、脚本错误和交互用例结果。页面未定义该函数时只确认加载完成；执行 `check` 不授予浏览网页、点击或 Android 操作权限。验收夹具位于 `test/fixtures/previewAcceptance` 和 `test/fixtures/previewError`，将对应 `public` 目录放入临时项目后即可复现四类结果。
+- PreviewHost.kt 管理进程，Browser.kt 限制请求并采集预览页的脚本错误，lib/browser.dart 等待内置浏览器页面加载。打开预览不授予模型读取、点击网页或操作 Android 的权限。加载回执不检验网页业务逻辑。用浏览器中的停止按钮结束预览。服务随宿主退出而结束。
 - codexpad_shell 每次审批等待 3 分钟，逾时不执行。仅批准已核对的命令。工具是否调用还取决于上游服务对函数调用的支持及模型选择。
 
 ## 代码导览
